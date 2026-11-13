@@ -393,6 +393,43 @@ def _download_stream(session, stream: str, target: Path, page_url: str) -> int:
 # 为什么要融合：每起一个子进程都要重新 import torch（2.8s）+ rvc_python（3.6s），
 # 实测 uvr_runner 冷启 4.6s、deecho_runner 4.6s、rvc_runner 7.1s——
 # 一首歌光"启动"就烧掉 15 秒左右。融合后只付一次。
+def plan_pitch(median_hz: float, target_hz: float, max_shift: int,
+               band: tuple[float, float] = (170.0, 450.0)) -> int:
+    """舒适带内不动；带外才移调。
+
+    为什么不"一律拉到目标"：XC5 是用花泽香菜的歌训的，她的舒适区本来就宽
+    （170–450Hz 都唱得动）。一律往下拉会把本来好好的歌压低，听着就是"太低了"。
+    只有差得太远（初音那种 700+、或男声 140）才值得移。
+    """
+    if median_hz <= 0:
+        return 0
+    low, high = band
+    if low <= median_hz <= high:
+        return 0
+    return choose_pitch(median_hz, target_hz, max_shift)
+
+
+def transpose_audio(source: Path, target: Path, semitones: int, ffmpeg: str) -> Path:
+    """整轨移调（时长不变，rubberband）。semitones=0 直接复制。"""
+    import shutil
+    import subprocess
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if semitones == 0:
+        shutil.copy2(source, target)
+        return target
+    ratio = 2 ** (semitones / 12.0)
+    done = subprocess.run(
+        [ffmpeg, "-y", "-v", "error", "-i", str(source),
+         "-filter:a", f"rubberband=pitch={ratio:.6f}",
+         "-ac", "2", "-ar", "44100", str(target)],
+        capture_output=True, text=True, errors="replace",
+    )
+    if done.returncode != 0 or not target.is_file():
+        raise RuntimeError(f"伴奏移调失败：{(done.stderr or '')[-300:]}")
+    return target
+
+
 def _free_gpu() -> None:
     try:
         import torch
@@ -445,6 +482,136 @@ def rvc_inprocess(
     rvc.infer_file(str(source), str(output))
 
 
+# ── 去混响（audio-separator 通道：可按模型名换）────────────────────────────
+# 产物的两个 stem 是 noreverb / reverb，取 noreverb（干声）。
+def dereverb_with_separator(
+    source: Path,
+    out_dir: Path,
+    model_name: str,
+    model_dir: Path,
+) -> Path:
+    from audio_separator.separator import Separator
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    sep = Separator(output_dir=str(out_dir), model_file_dir=str(model_dir))
+    emit(type="log", text=f"去混响（audio-separator）：{model_name}")
+    sep.load_model(model_filename=model_name)
+    produced = sep.separate(str(source)) or []
+    # audio-separator 返回的是**文件名**（相对 output_dir），不是绝对路径；
+    # 而且两个 stem 都带 "Vocals" 字样——只能靠 noreverb 判别，别用 vocals 兜底（实测挑错过）。
+    files = [Path(one) if Path(one).is_absolute() else (out_dir / Path(one).name) for one in produced]
+    emit(type="log", text="去混响产物：" + ", ".join(one.name for one in files))
+    for path in files:
+        if "noreverb" in path.name.lower() and path.is_file():
+            return path
+    for path in files:
+        low = path.name.lower()
+        if ("dry" in low or "no_reverb" in low) and path.is_file():
+            return path
+    for path in files:
+        if path.is_file() and "reverb" not in path.name.lower().replace("noreverb", ""):
+            return path
+    raise RuntimeError(f"去混响没有产出干声：{[one.name for one in files]}")
+
+
+def dereverb_model_choices(root: Path, current: str = "") -> list[dict[str, str]]:
+    """设置页下拉用：把常见的去混响模型列出来（能扫描到本地文件的标一下）。"""
+    known = [
+        ("", "不做去混响"),
+        ("dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt",
+         "Roformer 温和版（anvuew，推荐）"),
+        ("dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt", "Roformer 标准版（anvuew）"),
+        ("UVR-DeEcho-DeReverb", "VR UVR-DeEcho-DeReverb（FoxJoy）"),
+        ("UVR-De-Reverb", "VR UVR-De-Reverb（aufr33）"),
+        ("MDX23C-De-Reverb", "MDX23C De-Reverb（aufr33）"),
+    ]
+    # 能扫到本地文件的标一下「已下载」，省得用户猜哪个要等 900MB
+    def _mark(value: str, label: str) -> str:
+        if not value:
+            return label
+        candidates = [root / value]
+        for folder in ("data/models/uvr_models", "data/models/uvr_deecho"):
+            candidates.append(root / folder / value)
+            candidates.append(root / folder / f"{value}.pth")
+            candidates.append(root / folder / f"{value}.ckpt")
+        return f"{label}（已下载）" if any(one.is_file() for one in candidates) else f"{label}（需下载）"
+
+    options = [{"value": value, "label": _mark(value, label)} for value, label in known]
+    if current and all(option["value"] != current for option in options):
+        options.insert(1, {"value": current, "label": current})
+    return options
+
+
+# ── 分离（人声 / 伴奏）：audio-separator 通道，可换成 Roformer 族 ────────────
+_SEP_STEM_ALIASES = {
+    "vocals": ("vocal", "vocals", "voice"),
+    "instrumental": ("instrumental", "instrument", "other", "accompaniment"),
+}
+
+
+def separate_with_separator(
+    audio: Path,
+    out_dir: Path,
+    model_name: str,
+    model_dir: Path,
+) -> tuple[Path, Path]:
+    """用 audio-separator 的任意两轨模型分离 → (人声, 伴奏)。"""
+    from audio_separator.separator import Separator
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    sep = Separator(output_dir=str(out_dir), model_file_dir=str(model_dir))
+    emit(type="log", text=f"分离人声/伴奏（audio-separator）：{model_name}")
+    sep.load_model(model_filename=model_name)
+    produced = sep.separate(str(audio)) or []
+    files = [Path(one) if Path(one).is_absolute() else (out_dir / Path(one).name) for one in produced]
+    emit(type="log", text="分离产物：" + ", ".join(one.name for one in files))
+
+    def pick(kind: str) -> Path | None:
+        """只认文件名里**括号中的 stem 名**。
+
+        踩过的坑：模型名本身含 "vocals"（`source_(other)_vocals_mel_band_roformer.wav`），
+        拿子串去匹配会把伴奏当成人生（人声和伴奏取成同一个文件）。
+        """
+        import re as _re
+
+        aliases = _SEP_STEM_ALIASES[kind]
+        for path in files:
+            match = _re.search(r"\(([^)]+)\)", path.name)
+            stem = (match.group(1).strip().lower() if match else "")
+            if stem in aliases and path.is_file():
+                return path
+        return None
+
+    vocals = pick("vocals")
+    instrumental = pick("instrumental")
+    if vocals is None or instrumental is None:
+        raise RuntimeError(f"分离产物认不出来（要 vocals + instrumental）：{[one.name for one in files]}")
+    return vocals, instrumental
+
+
+def separator_model_choices(root: Path, current: str = "") -> list[dict[str, str]]:
+    """设置页下拉：常见两轨分离模型（公布的人声 SDR＋"已下载"标记）。"""
+    known = [
+        ("", "沿用 3_HP-Vocal-UVR（VR，老模型）"),
+        ("vocals_mel_band_roformer.ckpt",
+         "MelBand Roformer Vocals（Kimberley Jensen，SDR 12.6）"),
+        ("melband_roformer_big_beta4.ckpt", "MelBand Roformer Kim Big Beta 4 FT（SDR 12.5）"),
+        ("model_bs_roformer_ep_317_sdr_12.9755.ckpt", "BS-Roformer（Viperx，SDR 12.1）"),
+        ("UVR-MDX-NET-Inst_HQ_3.onnx", "MDX-Net Inst HQ3（体积小、老牌）"),
+    ]
+
+    def _mark(value: str, label: str) -> str:
+        if not value:
+            return label
+        candidates = [root / value, root / "data/models/uvr_models" / value]
+        return f"{label}（已下载）" if any(one.is_file() for one in candidates) else f"{label}（需下载）"
+
+    options = [{"value": value, "label": _mark(value, label)} for value, label in known]
+    if current and all(option["value"] != current for option in options):
+        options.insert(1, {"value": current, "label": _mark(current, current)})
+    return options
+
+
 def download(url: str, out_dir: Path) -> Path:
     """用 yt-dlp 下载成 wav（视频也行，只要音轨）。"""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -481,6 +648,11 @@ def find_uvr_outputs(out_dir: Path) -> tuple[Path, Path]:
             f"{[p.name for p in wavs]}"
         )
     return vocals, inst
+
+
+def system_config_music_models(system_config) -> str:
+    """audio-separator 的模型缓存目录（和 UVR 分离共用一处，省一次下载）。"""
+    return "data/models/uvr_models"
 
 
 def device_of(system_config) -> str:
@@ -648,11 +820,20 @@ def main(argv: list[str]) -> int:
             if not uvr_script.is_file():
                 raise FileNotFoundError(f"找不到 {uvr_script}")
             model = str(getattr(system_config, "music_cover_uvr_model", "") or "3_HP-Vocal-UVR.pth")
-            model_dir = Path("data/models/uvr_models")
+            model_dir = Path(str(request.get("model_dir") or "").strip() or "data/models/uvr_models")
             emit(type="log", text="分离人声/伴奏…")
-            if fused:
+            sep_model = str(request.get("separator_model") or "").strip()
+            used_roformer = False
+            if sep_model:
+                # Roformer 通道：人声 SDR 比 VR 老模型高一大截（12.6 vs 同代 8–9）
+                try:
+                    vocals, instrumental = separate_with_separator(audio, uvr_out, sep_model, model_dir)
+                    used_roformer = True
+                except Exception as exc:  # noqa: BLE001
+                    emit(type="log", text=f"Roformer 分离失败，退回 UVR：{type(exc).__name__}: {exc}")
+            if not used_roformer and fused:
                 vocals, instrumental = uvr_inprocess(audio, uvr_out, model, model_dir)
-            else:
+            elif not used_roformer:
                 run_script(sys.executable, uvr_script,
                            ["--input", str(audio), "--output-dir", str(uvr_out), "--model", model], root)
                 vocals, instrumental = find_uvr_outputs(uvr_out)
@@ -663,7 +844,22 @@ def main(argv: list[str]) -> int:
         deecho_script = root / "live" / "deecho_runner.py"
         deecho_dir = Path("data/models/uvr_deecho")
         vocal_for_rvc = vocals
-        if deecho_script.is_file() and deecho_dir.is_dir() and not request.get("skip_deecho"):
+        dereverb_model = str(request.get("dereverb_model") or "").strip()
+        if dereverb_model and not request.get("skip_deecho"):
+            # audio-separator 通道：换模型就能换掉"削太狠"的那个
+            try:
+                out_dir = job_dir / "dereverb"
+                model_dir = Path(str(request.get("model_dir") or "").strip()
+                                 or system_config_music_models(system_config))
+                vocal_for_rvc = dereverb_with_separator(
+                    vocals, out_dir, dereverb_model, model_dir,
+                )
+                emit(type="log", text=f"已去混响（{dereverb_model}）")
+            except Exception as exc:  # noqa: BLE001
+                emit(type="log", text=f"去混响（{dereverb_model}）失败，改用原人声：{type(exc).__name__}: {exc}")
+                vocal_for_rvc = vocals
+            _free_gpu()
+        elif deecho_script.is_file() and deecho_dir.is_dir() and not request.get("skip_deecho"):
             deecho_out = job_dir / "deecho" / "vocals_deecho.wav"
             deecho_out.parent.mkdir(parents=True, exist_ok=True)
             try:
@@ -683,6 +879,9 @@ def main(argv: list[str]) -> int:
             emit(type="log", text="没找到 deecho_runner.py / 模型目录，跳过去混响")
 
         # ② 换声
+        # 注意：pitch 在这后面才可能被赋值，但混音那步要用它——先给个默认值，
+        # 否则 skip_rvc 时会 UnboundLocalError（实测踩过）。
+        pitch = 0
         if request.get("skip_rvc"):
             converted = vocal_for_rvc
             emit(type="log", text="已跳过换声")
@@ -702,9 +901,13 @@ def main(argv: list[str]) -> int:
                 limit = int(request.get("pitch_max_shift") or 24)
                 median = estimate_median_f0(vocal_for_rvc)
                 if median > 0:
-                    pitch = choose_pitch(median, target, limit)
-                    emit(type="log", text=f"源人声中位 {median:.0f} Hz → 目标 {target:.0f} Hz"
-                                          f" → 移调 {pitch:+d} 半音（上限 ±{limit}）")
+                    pitch = plan_pitch(median, target, limit)
+                    if pitch == 0:
+                        emit(type="log", text=f"源人声中位 {median:.0f} Hz 落在舒适带 170–450 Hz 内"
+                                              f" → 不移调（原调最自然）")
+                    else:
+                        emit(type="log", text=f"源人声中位 {median:.0f} Hz 超出舒适带"
+                                              f" → 移到 {target:.0f} Hz：{pitch:+d} 半音（伴奏同步移调）")
                 else:
                     emit(type="log", text="估不出源音高，这次不移调")
             else:
@@ -747,7 +950,17 @@ def main(argv: list[str]) -> int:
                 ], root)
 
         # ③ 混音
-        final = mix(converted, instrumental, job_dir / "final_mix.wav", log,
+        # 人声被 RVC 移了调，伴奏必须跟着移——只移人声＝和声直接崩（"突然跑调"就是这么来的）
+        instrumental_for_mix = instrumental
+        if pitch != 0 and instrumental is not None:
+            try:
+                shifted = job_dir / "instrumental_shifted.wav"
+                transpose_audio(instrumental, shifted, pitch, ffmpeg_bin(system_config))
+                instrumental_for_mix = shifted
+                emit(type="log", text=f"伴奏已同步移调 {pitch:+d} 半音（与人声同调）")
+            except Exception as exc:  # noqa: BLE001
+                emit(type="log", text=f"伴奏移调失败，改用原调伴奏（可能不和谐）：{exc}")
+        final = mix(converted, instrumental_for_mix, job_dir / "final_mix.wav", log,
                     vocal_gain=float(request.get("vocal_gain") or 1.0), system_config=system_config)
         (job_dir / "manifest.json").write_text(
             json.dumps(

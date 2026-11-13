@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 # 这两种以前都不认，表现就是「说了点歌没反应」。
 _SING_RE = re.compile(
     r"(?P<verb>再唱一遍|再唱一次|唱一遍|唱一次|唱一首|唱首|唱一个|唱个|唱一下|唱唱看"
-    r"|来一首|来首|来一段|点一首|点首|点个|点歌|唱)"
+    r"|来一首|来首|来一段|点一首|点首|点个|点歌|想听|唱)"
     r"\s*[《「\"“]?([^》」\"”，。！？!?\n]{1,40})"
     r"(?:[》」\"”]|吧|呗|好不好|可以吗|吗|$)",
 )
@@ -55,7 +55,7 @@ _PITCH_OFF_RE = re.compile(r"原调|原key|原\s*key|不要移调|别移调|别�
 
 _ORDER_RE = re.compile(
     r"(?:再唱一遍|再唱一次|唱一遍|唱一次|唱一首|唱首|唱一个|唱个|唱一下|唱唱看"
-    r"|来一首|来首|来一段|点一首|点首|点个|点歌)"
+    r"|来一首|来首|来一段|点一首|点首|点个|点歌|想听)"
 )
 
 
@@ -94,11 +94,19 @@ class CoverSettings:
     rvc_index_rate: float = 0.3
     # 混音时人声的增益（伴奏固定 1.0）。觉得她的声音被伴奏压住就调到 1.3–1.6
     vocal_gain: float = 1.0
-    # 去混响（独立模型 VR-DeEchoAggressive）。MV 人声带混响，不去掉换声后就发闷/发哑
+    # 去混响（独立模型）。MV 人声带混响，不去掉换声后就发闷/发哑。
     skip_deecho: bool = False
+    # 换成 audio-separator 的去混响模型（更温和）：留空 = 用原来那个 FoxJoy VR-DeEchoAggressive。
+    # FoxJoy 的 aggressive 版压得狠，容易把人声也削薄；Roformer 的"温和版"保真好得多。
+    dereverb_model: str = "dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt"
+    # 去混响用的模型缓存目录（和 UVR 分离共用）
+    model_dir: str = ""
+    # 分离（去伴奏）用的模型：留空＝沿用 3_HP-Vocal-UVR（VR 老模型）；
+    # 填 Roformer 名＝走 audio-separator（人声 SDR 12.6 vs 8–9，明显更干净）
+    separator_model: str = "vocals_mel_band_roformer.ckpt"
     # 音高：auto 按源人声自动移到舒适区；off 不移调；数字 = 手动半音
     pitch_mode: str = "auto"
-    pitch_target_hz: float = 280.0
+    pitch_target_hz: float = 300.0
     pitch_max_shift: int = 24
     # 唱过的歌直接放（不重跑流水线）
     cache: bool = True
@@ -142,6 +150,14 @@ class CoverSettings:
             rvc_index_rate=max(0.0, min(1.0, float(raw.get("rvc_index_rate", base.rvc_index_rate) or 0.0))),
             vocal_gain=max(0.2, min(3.0, float(raw.get("vocal_gain", base.vocal_gain) or 1.0))),
             skip_deecho=_skip_flag(raw, "deecho", "skip_deecho", base.skip_deecho),
+            # 注意区分"没写"和"写了空"：没写＝用出厂默认（Roformer 温和版）；
+            # 显式写 "" ＝不走 audio-separator，回到老的 FoxJoy 通道。
+            dereverb_model=(base.dereverb_model if "dereverb_model" not in raw
+                            else str(raw.get("dereverb_model") or "").strip()),
+            model_dir=str(raw.get("model_dir") or "").strip(),
+            # 没写＝用出厂默认（Roformer）；显式写 "" ＝退回旧的 3_HP-Vocal-UVR
+            separator_model=(base.separator_model if "separator_model" not in raw
+                             else str(raw.get("separator_model") or "").strip()),
             cache=bool(raw.get("cache", base.cache)),
             pitch_mode=str(raw.get("pitch_mode") or base.pitch_mode).strip().lower(),
             pitch_target_hz=float(raw.get("pitch_target_hz", base.pitch_target_hz) or base.pitch_target_hz),
@@ -270,11 +286,19 @@ class CoverJob:
     index_rate: float = 0.3
     skip_deecho: bool = False
     vocal_gain: float = 1.0
-    # 去混响（独立模型 VR-DeEchoAggressive）。MV 人声带混响，不去掉换声后就发闷/发哑
+    # 去混响（独立模型）。MV 人声带混响，不去掉换声后就发闷/发哑。
     skip_deecho: bool = False
+    # 换成 audio-separator 的去混响模型（更温和）：留空 = 用原来那个 FoxJoy VR-DeEchoAggressive。
+    # FoxJoy 的 aggressive 版压得狠，容易把人声也削薄；Roformer 的"温和版"保真好得多。
+    dereverb_model: str = "dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt"
+    # 去混响用的模型缓存目录（和 UVR 分离共用）
+    model_dir: str = ""
+    # 分离（去伴奏）用的模型：留空＝沿用 3_HP-Vocal-UVR（VR 老模型）；
+    # 填 Roformer 名＝走 audio-separator（人声 SDR 12.6 vs 8–9，明显更干净）
+    separator_model: str = "vocals_mel_band_roformer.ckpt"
     # 音高：auto 按源人声自动移到舒适区；off 不移调；数字 = 手动半音
     pitch_mode: str = "auto"
-    pitch_target_hz: float = 280.0
+    pitch_target_hz: float = 300.0
     pitch_max_shift: int = 24
     # 唱过的歌直接放（不重跑流水线）
     cache: bool = True
@@ -432,6 +456,9 @@ class CoverRunner:
             index_rate=cfg.rvc_index_rate,
             vocal_gain=cfg.vocal_gain,
             skip_deecho=cfg.skip_deecho,
+            dereverb_model=cfg.dereverb_model,
+            model_dir=cfg.model_dir,
+            separator_model=cfg.separator_model,
         )
         job.work_dir = work_dir
         thread = threading.Thread(target=self._run, args=(job, python, root, cfg, on_done, on_log),
@@ -446,6 +473,8 @@ class CoverRunner:
              "skip_uvr": job.skip_uvr, "skip_rvc": job.skip_rvc,
              "model": job.model, "index": job.index,
              "vocal_gain": job.vocal_gain, "skip_deecho": job.skip_deecho,
+             "dereverb_model": job.dereverb_model, "model_dir": job.model_dir,
+             "separator_model": job.separator_model,
              "index_rate": job.index_rate, "work_dir": job.work_dir,
              "pitch_mode": job.pitch_mode, "pitch_target": job.pitch_target,
              "pitch_max_shift": job.pitch_max_shift},
@@ -594,12 +623,15 @@ def sing_query_of(text: str) -> str | None:
     match = _SING_RE.search(body)
     if not match:
         return None
-    bare = str(match.group("verb") or "") == "唱"
+    verb = str(match.group("verb") or "")
+    bare = verb in ("唱", "想听")
     if bare and _NOT_SING_RE.search(body):
         return None
     if _NOT_SING_RE.search(body) and not _ORDER_RE.search(body):
         return None
     title = match.group(2).strip(" 　《》「」\"“”")
+    if verb == "想听" and title[:1] in ("你", "他", "她", "它", "说"):
+        return None       # 「我想听你说…」不是点歌
     # 「恋爱循环 原调」→ 歌名只留歌名，"原调"是要求不是歌名的一部分
     title = re.sub(r"(原调|原\s*key|不要移调|别移调|别降调|不用降|保留原调)", "", title, flags=re.I)
     title = re.sub(r"(吧|呗|好不好|可以吗|啊|呀)$", "", title).strip()

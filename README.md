@@ -190,47 +190,94 @@ B 站 `playurl` 会给 12 个左右的候选 URL（`baseUrl` + 多个 `backupUrl
 而 runner 的 cwd 在"跑流水线的那个安装"里，结果成品会写到**那边**去（实测发生过）。
 宿主的 `config.project_root` 同理不可靠——子进程里解析出来可能是另一个安装。
 
-## 音高：所有翻唱都拉到她的舒适区
+## 去伴奏（人声分离）：也可以换模型
 
-源曲的音域差异很大（初音 700–800 Hz、一般女声 250–350 Hz、男声 130–160 Hz），
-原样换声就会忽高忽低：高音源挤成嘶哑的喊叫，低音源又闷。所以换声前先量、再算：
+**默认已经是 MelBand Roformer Vocals（Kimberley Jensen）**——主人 A/B 听过之后的判定：
+"非常干净，旧模型比不了一点"。想退回老模型，把 `separator_model` 显式写成 `""` 即可。
+
+audio-separator 里同一件事的 SOTA 是 Roformer 族，**公布的人声 SDR** 差得不少：
+
+| 模型 | 人声 SDR | 体积 |
+| --- | --- | --- |
+| `vocals_mel_band_roformer.ckpt`（MelBand Roformer Vocals, Kimberley Jensen） | **12.60** | ~913 MB |
+| `melband_roformer_big_beta4.ckpt`（Big Beta 4 FT, unwa） | 12.52 | 大 |
+| `model_bs_roformer_ep_317_sdr_12.9755.ckpt`（BS-Roformer, Viperx） | 12.10 | 中 |
+| `htdemucs_ft`（Demucs v4） | 10.79 | 中 |
+| `3_HP-Vocal-UVR.pth`（旧默认 VR） | 无公布值，同代 VR 约 8–9 | 小 |
+
+设置项：`separator_model`（默认 `vocals_mel_band_roformer.ckpt`；写 `""` ＝退回 `uvr_runner.py` 的 3_HP）。
+
+同一首 90 秒录音室源实测：
+
+| | 人声 RMS | 伴奏 RMS | 人声与伴奏相关 |
+| --- | --- | --- | --- |
+| VR 3_HP-Vocal-UVR | 0.0285 | 0.0585 | +0.056 |
+| MelBand Roformer | **0.0305** | 0.0588 | **+0.018** |
+
+人声更实一点、两边串音更少（相关 +0.056 → +0.018）。听感自己判断：
+`tmp/sep_ab/` 里放了两个模型的人声/伴奏四份。
+
+## 去混响：可以换模型（默认那个压得狠）
+
+`live/deecho_runner.py` 写死了 FoxJoy 的 **VR-DeEcho-Aggressive**——它压得狠，
+副作用是人声被削薄、发金属味（"失真太多"多半是这一步）。插件现在支持换成 audio-separator
+里的去混响模型（`dereverb_model`，设置页下拉，留空＝原来的 FoxJoy）：
+
+| 模型 | 体积 | 说明 |
+| --- | --- | --- |
+| `dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt` | ~913 MB | **MelBand Roformer 温和版**（anvuew），SDR 18.8，推荐试 |
+| `dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt` | ~913 MB | Roformer 标准版（更狠一点） |
+| `MDX23C-De-Reverb` | 小 | MDX23C（aufr33），速度快、没那么细 |
+| `UVR-De-Reverb` / `UVR-DeEcho-DeReverb` | 小 | VR 架构，比 aggressive 温和 |
+| 留空 | — | 不走去混响（`skip_deecho` 时） |
+
+**默认已经是 Roformer 温和版**（`dereverb_model` 的出厂值就是它）——主人 A/B 听过之后的判定：
+FoxJoy 那个 aggressive 削得太狠，Roformer 温和版明显更像"去掉混响、留住人声"。
+
+同一个 25 秒人声的客观测量（25s 片段，越接近原始越"保真"）：
+
+| | 对数谱距离 | 能量变化 | 谱平坦度（金属/沙沙味） | 突变帧 |
+| --- | --- | --- | --- | --- |
+| FoxJoy Aggressive | 5.41 dB | −0.87 dB | 0.0057 | 1.0% |
+| Roformer 温和版 | 6.93 dB | −0.99 dB | 0.0380 | 1.9% |
+
+数字只能当参考——**哪个听着不"削"，要耳朵定**。所以插件把开关留给你：
+想更干净就关掉这一步（`skip_deecho: true`，录音室音源常常根本不需要去混响）。
+
+> 踩过的两个坑：audio-separator 返回的是**文件名**不是路径（要拼 out_dir）；
+> 而且 reverb/noreverb 两个 stem 都含 "Vocals" 字样，只能靠 `noreverb` 判别——
+> 早先拿 "vocals" 兜底，结果把**带混响**的那轨当成干声用了。
+
+## 音高：舒适带内不动，要动就连伴奏一起动
+
+**这里踩过两个坑，都很致命：**
+
+1. ~~一律拉到 220/280 Hz~~：XC5 是拿花泽香菜的歌训的，170–450 Hz 本来就是她的舒适区。
+   一律往下拉 = 本来唱得好好的歌被压闷，听着就是"太低了"。
+2. ~~只移人声、不移伴奏~~：人声降 5 个半音、伴奏还在原调，**和声直接崩**——
+   表现就是"突然跑调"（长音和副歌最明显）。参数怎么调都救不回来。
+
+现在的规则：
 
 ```
-估源人声中位 f0（librosa.pyin，取前 45 秒）
-→ 位移 = round(12 × log2(目标 / 源中位))，夹在 ±上限内
-→ 作为 RVC 的 f0up_key 传给换声
+源人声中位落在 170–450 Hz → 不移调（原调最自然，零损失）
+超出舒适带（初音 700+ / 男声 140）→ 移到 300 Hz，并且伴奏同步移调（rubberband，时长不变）
 ```
+
+实测（90 秒录音室源，人声与伴奏的移调量必须一致）：
+
+| 参数 | 原人声 | 换声后 | 伴奏 | 结论 |
+| --- | --- | --- | --- | --- |
+| `pitch=0` | 324 Hz | 321 Hz | 原调 | 同调 ✅ |
+| `pitch=-5` | 324 Hz | 235 Hz（−5.4 半音） | −5 半音（chroma 口径 5 ≡ −5） | 同调 ✅ |
 
 设置项：
 
 ```yaml
-pitch_mode: auto        # auto 自动｜off 不动｜写数字（如 -5）手动
-pitch_target_hz: 280    # 舒适区中心（XC5 是拿花泽香菜的歌训练的，别压太低）
-pitch_max_shift: 24     # 自动移调上限（两个八度）
+pitch_mode: auto        # auto 舒适带判定｜off 不动｜数字 手动
+pitch_target_hz: 300    # 只有超出舒适带时才用
+pitch_max_shift: 24
 ```
-
-实测（同一首 90 秒录音室源，三种策略）：
-
-| 策略 | 源中位 | 换声后 | 超 500 Hz 帧 |
-| --- | --- | --- | --- |
-| 目标 220（太闷） | 339 Hz | 225 Hz | 0.2% |
-| **目标 280（新默认）** | 339 Hz | **284 Hz** | 0.3% |
-| 原调（`pitch_mode: off`） | 339 Hz | 336 Hz | 3.1% |
-
-想完全不动音高，说「唱一首 XX **原调**」——句子里带 `原调 / 原key / 别降调 / 不要移调`
-会自动关掉移调，而且这几个词不会被当成歌名的一部分。
-
-换算表（目标 220 Hz）：
-
-| 源中位 | 位移 | 结果 |
-| --- | --- | --- |
-| 775 Hz（初音） | −22 | 217 Hz |
-| 440 Hz | −12 | 220 Hz |
-| 334 Hz | −7 | 223 Hz |
-| 220 Hz | 0 | 220 Hz |
-| 140 Hz（男声） | +8 | 222 Hz |
-
-音高策略也算进缓存签名——改了 `pitch_mode` / 目标值，旧成品会失效重做。
 
 ## 播放也要排队（不然两首会叠在一起）
 

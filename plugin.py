@@ -37,7 +37,7 @@ PLUGIN_DESCRIPTION = (
 
 class NanamiCoverPlugin(PluginBase):
     plugin_id = PLUGIN_ID
-    plugin_version = "0.2.0"
+    plugin_version = "0.3.0"
     plugin_name = "七海千秋 · 唱歌"
 
     def __init__(self) -> None:
@@ -54,6 +54,7 @@ class NanamiCoverPlugin(PluginBase):
         self._started_turn: str = ""
         self._last_title: str = ""
         self._last_submit_at: float = 0.0
+        self._handled_message: str = ""
 
     @property
     def plugin_description(self) -> str:
@@ -101,9 +102,12 @@ class NanamiCoverPlugin(PluginBase):
         settings = self._store.get() if self._store else None
         if settings is None or self._runner is None or not settings.enabled:
             return
-        title = _pick_song(context.messages)
+        title, fingerprint = _pick_song(context.messages)
         if not title:
             return
+        if fingerprint and fingerprint == self._handled_message:
+            return            # 同一条消息只处理一次（before_chat 可能被调多次）
+        self._handled_message = fingerprint
         # 同一首歌还在队列里就不重复排（避免一句话被拆成两次触发）
         if title == self._last_title and self._queue is not None and self._queue.pending_count() > 0:
             return
@@ -297,9 +301,17 @@ class NanamiCoverPlugin(PluginBase):
                     {"key": "uvr", "label": "人声分离（UVR）", "type": "checkbox",
                      "defaultValue": current.uvr,
                      "description": "关掉就整首当人声处理，成品没有伴奏。"},
+                    {"key": "separator_model", "label": "分离模型", "type": "select",
+                     "defaultValue": cfg.separator_model or "",
+                     "options": _separator_options(root, cfg.separator_model),
+                     "description": "留空＝3_HP-Vocal-UVR（老）", "span": "full"},
                     {"key": "rvc", "label": "换声（RVC）", "type": "checkbox",
                      "defaultValue": current.rvc,
                      "description": "关掉只做分离，保留原唱腔。用来快速试听。"},
+                    {"key": "dereverb_model", "label": "去混响模型", "type": "select",
+                     "defaultValue": cfg.dereverb_model or "",
+                     "options": _dereverb_options(root, cfg.dereverb_model),
+                     "description": "留空＝原 FoxJoy 那个（压得狠）", "span": "full"},
                     {"key": "deecho", "label": "去混响", "type": "checkbox",
                      "defaultValue": current.deecho,
                      "description": "需要 live/deecho_runner.py 和 data/models/uvr_deecho/，缺了会自动跳过。"},
@@ -421,6 +433,8 @@ class NanamiCoverPlugin(PluginBase):
             "pick_index": cfg.pick_index,
             "deliver_audio": cfg.deliver_audio,
             "cache": cfg.cache,
+            "dereverb_model": cfg.dereverb_model,
+            "separator_model": cfg.separator_model,
             "timeout": cfg.timeout,
         }
 
@@ -457,6 +471,8 @@ class NanamiCoverPlugin(PluginBase):
             "pick_index": int(_num("pick_index", 0, 0, 7)),
             "deliver_audio": _bool("deliver_audio", True),
             "cache": _bool("cache", True),
+            "dereverb_model": str(values.get("dereverb_model") or "").strip(),
+            "separator_model": str(values.get("separator_model") or "").strip(),
             "timeout": round(_num("timeout", 900.0, 60.0, 7200.0), 1),
         }
         self._store.save(patch)
@@ -640,22 +656,49 @@ def _append_system(messages: list[dict[str, Any]], text: str) -> None:
     messages.insert(index, {"role": "system", "content": text})
 
 
-def _pick_song(messages: list[dict[str, Any]]) -> str:
-    """从最近几条用户消息里认歌。
+def _pick_song(messages: list[dict[str, Any]]) -> tuple[str, str]:
+    """只认**这一轮最新那条**用户消息 → (歌名, 那条消息的指纹)。
 
-    只看最后一条不够：别的插件（比如人格模型）可能在我们后面又追加了一条 user 消息，
-    那样"唱一首X"就被挡在后面了。这里往回看三条，取第一条能认出歌名的。
+    为什么不往回看：以前为了躲"别的插件在我后面追加 user 消息"往回看三条，
+    结果这一轮说「darling dance」（没匹配上）时，它退上去把上一轮的「唱一首 雨爱」
+    又认了一遍——她就跑去唱雨爱了（实测踩过）。
+    现在的口径：只看最新那条；认不出来就这一轮不做，绝不吃回头草。
+    拿指纹是为了同一句话不被重复处理（before_chat 一轮可能被调多次）。
     """
-    texts = [
-        str(message.get("content") or "").strip()
-        for message in messages
-        if str(message.get("role") or "") == "user"
-    ]
-    for text in reversed(texts[-3:]):
-        title = sing_query_of(text)
-        if title:
-            return title
-    return ""
+    for message in reversed(messages):
+        if str(message.get("role") or "") != "user":
+            continue
+        raw = str(message.get("content") or "")
+        body = _strip_injected(raw)
+        if not body:
+            return "", ""
+        return sing_query_of(body) or "", _fingerprint(body)
+    return "", ""
+
+
+def _strip_injected(text: str) -> str:
+    """去掉可能被别的插件拼进用户消息里的外壳（时间戳、卡片行），只留人话。"""
+    body = str(text or "")
+    # 去掉开头的「[本地时间 …]」这类前缀
+    while body.startswith("["):
+        end = body.find("]")
+        if end < 0:
+            break
+        body = body[end + 1:].lstrip("\n 　")
+    # 卡片是整段括号说明时，取最后一行（她的话/他的话通常贴在最末）
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    if len(lines) > 1:
+        for line in reversed(lines):
+            if not line.startswith(("（", "(", "【", "[")):
+                return line
+        return lines[-1]
+    return body.strip()
+
+
+def _fingerprint(text: str) -> str:
+    import hashlib
+
+    return hashlib.sha1(str(text or "").encode("utf-8", "replace")).hexdigest()[:16]
 
 
 def _last_user_text(messages: list[dict[str, Any]]) -> str:
@@ -665,6 +708,42 @@ def _last_user_text(messages: list[dict[str, Any]]) -> str:
     return ""
 
 
+def _separator_options(root, current: str) -> list[dict[str, str]]:
+    try:
+        from pathlib import Path as _P
+
+        return _runner_module().separator_model_choices(root, current)
+    except Exception:  # noqa: BLE001
+        return [{"value": "", "label": "留空＝3_HP-Vocal-UVR"}]
+
+
+def _runner_module():
+    import importlib.util as _u
+    from pathlib import Path as _P
+
+    spec = _u.spec_from_file_location(
+        "cover_runner_sep", _P(__file__).resolve().parent / "runner.py"
+    )
+    module = _u.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _dereverb_options(root, current: str) -> list[dict[str, str]]:
+    try:
+        import importlib.util as _u
+        from pathlib import Path as _P
+
+        spec = _u.spec_from_file_location(
+            "cover_runner_dereverb", _P(__file__).resolve().parent / "runner.py"
+        )
+        module = _u.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.dereverb_model_choices(root, current)
+    except Exception:  # noqa: BLE001
+        return [{"value": "", "label": "留空＝原 FoxJoy"}]
+
+
 def _profile(settings, source: str, skip_rvc: bool, pitch_mode: str = "") -> str:
     """参数签名：任何会影响"听感"的设置变一下，缓存就换一份新的。"""
     return "|".join([
@@ -672,7 +751,8 @@ def _profile(settings, source: str, skip_rvc: bool, pitch_mode: str = "") -> str
         str(settings.rvc_index),
         f"ir={settings.rvc_index_rate}",
         f"gain={settings.vocal_gain}",
-        f"deecho={not settings.skip_deecho}",
+        f"deecho={not settings.skip_deecho}:{settings.dereverb_model}",
+        f"sep={settings.separator_model}",
         f"rvc={not skip_rvc}",
         f"source={source}",
         f"pitch={pitch_mode or settings.pitch_mode}:{settings.pitch_target_hz:g}:{settings.pitch_max_shift}",
