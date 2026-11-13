@@ -1,0 +1,51 @@
+# 七海千秋 · 唱歌
+#
+# 说明：插件本身**不带** torch / UVR / RVC 这些重依赖，它用子进程去调另一个"能跑流水线"的解释器。
+# 所以下面两个路径是这套东西能不能跑起来的关键。
+
+enabled: true
+# 用哪个角色的身份唱（她做完会把成品当这个角色的语音推回聊天）
+character_name: 七海千秋
+
+# 跑重活的那个安装目录：里面要有 live/music_cover_pipeline.py，并且它的 runtime 装了
+# torch / audio-separator / rvc-python。
+# 留空 = 自动探测（环境变量 SHINSEKAI_COVER_APP_ROOT → 同级目录里带这个流水线的安装）。
+app_root: ""
+# 那个安装的解释器；留空 = <app_root>/runtime/python.exe
+runner_python: ""
+
+# 音源：local（本地文件 / 直链）｜bilibili｜youtube
+source: bilibili
+# 搜索结果里默认选第几个（0 起）
+pick_index: 0
+# 跳过换声：只做人声分离（用来快速试听，不跑 RVC）
+skip_rvc: false
+# 换声用的 RVC 模型（相对 app_root 或绝对路径）。
+# 仓库里**不包含模型文件**，请填你自己的 .pth / .index（放在 app_root/data/models/rvc/ 下最省事）。
+rvc_model: data/models/rvc/XC5.pth
+rvc_index: data/models/rvc/XC5.index
+# 音色贴合度（原项目用 0.3）：0.3 更贴近原唱腔、更清楚；0.75 更像她本人录音但更糊
+rvc_index_rate: 0.3
+# 音高：auto = 按源人声的中位音高，自动算整数半音位移，把成品落进她的舒适区；
+# off = 不移调（完全照原曲）；也可以写具体数字（如 -5）手动指定。
+pitch_mode: auto
+# 舒适区中心（Hz）。XC5 是用花泽香菜的歌训练的，本身就能唱高一些；
+# 220 压得太低（恋爱循环被压掉 7 个半音，听着发闷），280 只移 2~3 个半音，保留原来的亮度。
+pitch_target_hz: 280
+# 自动移调的上限（半音）。太大音质会崩，24 就是两个八度。
+pitch_max_shift: 24
+# 混音时人声的增益（伴奏固定 1.0）。她的声音被伴奏压住就调到 1.3–1.6
+vocal_gain: 1.3
+# 去混响（FoxJoy VR-DeEchoAggressive）：MV 的人声带混响，不去掉的话换声后发闷、发哑。
+# 需要 <app_root>/live/deecho_runner.py 和 <app_root>/data/models/uvr_deecho/。
+# 找不到会自动跳过（日志里会写）。
+skip_deecho: false
+# 唱过的歌直接放出来，不重跑流水线（换了模型 / index_rate 会自动失效重做）
+cache: true
+
+# 单次任务上限（秒）。UVR + RVC 一首歌通常 2–5 分钟，慢机器会更久
+timeout: 900
+# 做完要不要把成品当她的语音推进聊天
+deliver_audio: true
+# 完成时她说的话，{title} 换成歌名
+done_speech: "唱好了……《{title}》。你听着。"

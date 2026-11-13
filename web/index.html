@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>点歌台</title>
+<style>
+  :root {
+    --bg: #fff6fa;
+    --card: #ffffff;
+    --ink: #4a3b44;
+    --muted: #9b8792;
+    --pink: #ec78a0;
+    --green: #4bbf8a;
+    --amber: #e0a13a;
+    --red: #d9534f;
+    --line: #f2e2ea;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #1e1a1d;
+      --card: #262228;
+      --ink: #ece4e8;
+      --muted: #9d8f97;
+      --line: #3a3339;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 18px;
+    background: var(--bg);
+    color: var(--ink);
+    font: 14px/1.6 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  h1 { font-size: 17px; margin: 0 0 4px; }
+  .hint { color: var(--muted); font-size: 12px; margin-bottom: 16px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 14px 16px;
+    margin-bottom: 14px;
+  }
+  .row { display: flex; align-items: center; gap: 10px; }
+  .grow { flex: 1; min-width: 0; }
+  .title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .meta { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .chip {
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--line);
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .chip.running { background: #fde8f0; color: var(--pink); }
+  .chip.done { background: #e4f6ec; color: var(--green); }
+  .chip.failed { background: #fdeaea; color: var(--red); }
+  .chip.queued { background: #fdf3e0; color: var(--amber); }
+  .bar { height: 6px; border-radius: 999px; background: var(--line); overflow: hidden; margin-top: 8px; }
+  .bar > i { display: block; height: 100%; background: var(--pink); transition: width .4s ease; }
+  .empty { color: var(--muted); font-size: 13px; }
+  .stage { color: var(--pink); font-size: 12px; }
+  .path { font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); word-break: break-all; }
+  footer { color: var(--muted); font-size: 11px; margin-top: 6px; }
+</style>
+</head>
+<body>
+<h1>点歌台</h1>
+<div class="hint">
+  对她说一句「唱一首 XX」就会排到这里。一次只做一首，做完的成品会作为她的语音出现在聊天里。
+</div>
+
+<div class="card" id="now">
+  <div class="empty" id="now-empty">现在没有在做的歌。</div>
+</div>
+
+<div class="card">
+  <div class="row" style="margin-bottom:8px">
+    <div class="grow" style="font-weight:600;font-size:13px">排队中</div>
+    <span class="chip" id="queued-count">0</span>
+  </div>
+  <div id="queued"><div class="empty">队伍是空的。</div></div>
+</div>
+
+<div class="card">
+  <div class="row" style="margin-bottom:8px">
+    <div class="grow" style="font-weight:600;font-size:13px">最近做完的</div>
+  </div>
+  <div id="recent"><div class="empty">还没有记录。</div></div>
+</div>
+
+<footer id="stamp">载入中…</footer>
+
+<script>
+const STATE_TEXT = {
+  queued: "排队中",
+  running: "进行中",
+  done: "完成",
+  failed: "失败",
+  cancelled: "已取消",
+};
+
+function esc(text) {
+  return String(text == null ? "" : text).replace(/[&<>"]/g, (one) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;",
+  }[one]));
+}
+
+function when(stamp) {
+  if (!stamp) return "";
+  const date = new Date(stamp * 1000);
+  return date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+function itemCard(item, showBar) {
+  const state = item.state || "queued";
+  const chip = '<span class="chip ' + esc(state) + '">' + esc(STATE_TEXT[state] || state) + "</span>";
+  const stage = item.stage ? '<span class="stage">' + esc(item.stage) + "</span>" : "";
+  const message = item.message ? '<div class="meta">' + esc(item.message) + "</div>" : "";
+  const path = item.output ? '<div class="path">' + esc(item.output) + "</div>" : "";
+  const bar = showBar && state === "running"
+    ? '<div class="bar"><i style="width:' + Math.round((item.progress || 0) * 100) + '%"></i></div>'
+    : "";
+  return '<div class="row" style="align-items:flex-start;margin-bottom:10px">'
+    + '<div class="grow"><div class="title">' + esc(item.title || "(未命名)") + "</div>"
+    + '<div class="meta">' + stage + (stage && item.source ? " · " : "") + esc(item.source || "")
+    + " · " + esc(when(item.started_at || item.queued_at)) + "</div>"
+    + message + path + bar + "</div>" + chip + "</div>";
+}
+
+async function refresh() {
+  try {
+    const response = await fetch("./queue.json?_=" + Date.now(), { cache: "no-store" });
+    const data = await response.json();
+    const running = data.running;
+    const queued = data.queued || [];
+    const recent = (data.recent || []).slice().reverse();
+
+    document.getElementById("now").innerHTML = running
+      ? itemCard(running, true)
+      : '<div class="empty" id="now-empty">现在没有在做的歌。</div>';
+    document.getElementById("queued-count").textContent = String(queued.length);
+    document.getElementById("queued").innerHTML = queued.length
+      ? queued.map((one, index) => itemCard(one, false)
+          .replace('class="chip queued"', 'class="chip queued"')
+          .replace('<div class="title">', '<div class="title">' + (index + 1) + ". ")).join("")
+      : '<div class="empty">队伍是空的。</div>';
+    document.getElementById("recent").innerHTML = recent.length
+      ? recent.map((one) => itemCard(one, false)).join("")
+      : '<div class="empty">还没有记录。</div>';
+    document.getElementById("stamp").textContent = "最后更新：" + when(data.updated_at);
+  } catch (error) {
+    document.getElementById("stamp").textContent = "读不到队列快照（" + error + "）";
+  }
+}
+
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>
