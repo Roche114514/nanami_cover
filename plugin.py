@@ -21,7 +21,7 @@ from typing import Any
 
 from sdk.plugin import PluginBase
 
-from .cover import CoverJob, CoverRunner, SettingsStore, sing_query_of
+from .cover import CoverJob, CoverRunner, CoverSettings, SettingsStore, sing_query_of
 from .cover import _looks_like_path, wants_original_pitch
 from .cache import CoverCache
 from .queue import CoverQueue, STATE_QUEUED
@@ -80,6 +80,7 @@ class NanamiCoverPlugin(PluginBase):
         register.register_before_chat_hook(self._on_before_chat)
         register.register_llm_tool(self._register_tools)
         self._register_page(register, code_dir)
+        self._register_settings(register)
         logger.info("nanami_cover: 接线完成（character=%s, source=%s）", settings.character_name, settings.source)
 
     def _on_init_chat(self, context) -> None:
@@ -141,13 +142,13 @@ class NanamiCoverPlugin(PluginBase):
                 query: 歌名、BV 号或音频直链。
                 source: 音源，local / bilibili / youtube；留空用插件设置。
                 pick_index: 搜索结果里选第几个（0 起）。
-                skip_rvc: 跳过换声（只分离，用来先试听）。
+                skip_rvc: 传 true 表示这次只想试听、跳过换声；不传就跟插件设置里的开关走。
             """
             accepted, note = self._submit(
                 str(query or ""),
                 source or settings.source,
                 pick_index=int(pick_index or 0),
-                skip_rvc=bool(skip_rvc),
+                skip_rvc=True if skip_rvc else None,
             )
             return _json({"accepted": accepted, "note": note})
 
@@ -163,7 +164,7 @@ class NanamiCoverPlugin(PluginBase):
         source: str,
         *,
         pick_index: int = 0,
-        skip_rvc: bool = False,
+        skip_rvc: bool | None = None,
         pitch_mode: str = "",
     ) -> tuple[bool, str]:
         settings = self._store.get() if self._store else None
@@ -173,7 +174,9 @@ class NanamiCoverPlugin(PluginBase):
         if not title:
             return False, "没说唱哪首"
 
-        profile = _profile(settings, source, skip_rvc, pitch_mode)
+        # None = 交给设置页决定；只有显式传值才覆盖
+        effective_skip_rvc = settings.skip_rvc if skip_rvc is None else skip_rvc
+        profile = _profile(settings, source, effective_skip_rvc, pitch_mode)
         keys = CoverCache.keys_for(title, source)
         if settings.cache and self._cache is not None:
             hit = self._cache.lookup(keys, profile)
@@ -182,7 +185,8 @@ class NanamiCoverPlugin(PluginBase):
                 logger.info("nanami_cover: 缓存命中《%s》→ %s", title, output)
                 self._queue.record_replay(title=title, source=source, output=output)
                 display = str(hit.get("title") or title)
-                self._deliver(CoverJob(query=title, source=source, pick_index=0, skip_rvc=skip_rvc,
+                self._deliver(CoverJob(query=title, source=source, pick_index=0,
+                                       skip_rvc=effective_skip_rvc,
                                        final=output, job_dir=str(Path(output).parent),
                                        title_hint=display))
                 return True, f"《{title}》唱过，直接放给你听"
@@ -252,6 +256,217 @@ class NanamiCoverPlugin(PluginBase):
         )
         logger.info("nanami_cover: 已注册「点歌台」页面")
 
+    # ── 插件设置页（宿主用 schema 渲染，不用自己写 HTML）────────────────
+    def _register_settings(self, register) -> None:
+        from sdk.types import FrontendConfigContribution
+
+        try:
+            schema = self._settings_schema()
+        except Exception:  # noqa: BLE001
+            logger.exception("nanami_cover: 设置页 schema 构建失败，跳过注册")
+            return
+        self._schema_ref = schema
+        register.register_frontend_config_page(
+            FrontendConfigContribution(
+                page_id="cover_settings",
+                title="唱歌设置",
+                description=(
+                    "选换声模型、开关每一道处理、调音色。保存后下一首生效。"
+                    "模型列表在打开本页时扫描 data/models/rvc/，新放进去的模型要重载插件才会出现。"
+                ),
+                order=61.0,
+                schema=schema,
+                load_values=self._settings_values,
+                save_values=self._settings_save,
+            )
+        )
+        logger.info("nanami_cover: 已注册「唱歌设置」页面")
+
+    def _settings_schema(self) -> list[dict[str, Any]]:
+        cfg = self._store.get() if self._store else None
+        root = _installed_root(cfg)
+        pth = _model_choices(root, cfg.rvc_model if cfg else "", ".pth")
+        idx = _model_choices(root, cfg.rvc_index if cfg else "", ".index")
+        current = cfg or CoverSettings()
+        return [
+            {
+                "id": "stage",
+                "title": "处理步骤",
+                "description": "每一道都可以单独关掉；关掉就不调用那个模型。",
+                "fields": [
+                    {"key": "uvr", "label": "人声分离（UVR）", "type": "checkbox",
+                     "defaultValue": current.uvr,
+                     "description": "关掉就整首当人声处理，成品没有伴奏。"},
+                    {"key": "rvc", "label": "换声（RVC）", "type": "checkbox",
+                     "defaultValue": current.rvc,
+                     "description": "关掉只做分离，保留原唱腔。用来快速试听。"},
+                    {"key": "deecho", "label": "去混响", "type": "checkbox",
+                     "defaultValue": current.deecho,
+                     "description": "需要 live/deecho_runner.py 和 data/models/uvr_deecho/，缺了会自动跳过。"},
+                ],
+            },
+            {
+                "id": "model",
+                "title": "换声模型",
+                "description": "列表来源：<app_root>/data/models/rvc/ 与当前模型所在目录。",
+                "fields": [
+                    {"key": "rvc_model", "label": "模型（.pth）", "type": "select",
+                     "defaultValue": current.rvc_model, "options": pth,
+                     "visibleWhen": {"rvc": True}},
+                    {"key": "rvc_index", "label": "特征索引（.index）", "type": "select",
+                     "defaultValue": current.rvc_index, "options": idx,
+                     "description": "有就更好，没有也能换声。", "visibleWhen": {"rvc": True}},
+                    {"key": "rvc_index_rate", "label": "音色贴合度", "type": "number",
+                     "defaultValue": current.rvc_index_rate, "min": 0.0, "max": 1.0, "step": 0.05,
+                     "description": "0.3 更贴原唱腔、更清楚；0.75 更像她本人录音但更糊。",
+                     "visibleWhen": {"rvc": True}},
+                ],
+            },
+            {
+                "id": "voice",
+                "title": "音色与混音",
+                "fields": [
+                    {"key": "pitch_mode", "label": "音高", "type": "select",
+                     "defaultValue": current.pitch_mode,
+                     "options": [
+                         {"value": "auto", "label": "auto：按源人声自动移调"},
+                         {"value": "off", "label": "off：不移调，完全照原曲"},
+                     ]},
+                    {"key": "pitch_target_hz", "label": "舒适区中心（Hz）", "type": "number",
+                     "defaultValue": current.pitch_target_hz, "min": 100, "max": 500, "step": 5,
+                     "description": "280 只移 2 到 3 个半音，保留原来的亮度。",
+                     "visibleWhen": {"pitch_mode": "auto"}},
+                    {"key": "vocal_gain", "label": "人声音量", "type": "number",
+                     "defaultValue": current.vocal_gain, "min": 0.2, "max": 3.0, "step": 0.1,
+                     "description": "伴奏固定 1.0。她的声音被伴奏压住就调到 1.3 到 1.6。"},
+                ],
+            },
+            {
+                "id": "source",
+                "title": "音源",
+                "fields": [
+                    {"key": "source", "label": "默认来源", "type": "select",
+                     "defaultValue": current.source,
+                     "options": [
+                         {"value": "bilibili", "label": "B 站"},
+                         {"value": "youtube", "label": "YouTube"},
+                         {"value": "local", "label": "本地文件 / 直链"},
+                     ]},
+                    {"key": "pick_index", "label": "搜索结果选第几个", "type": "integer",
+                     "defaultValue": current.pick_index, "min": 0, "max": 7, "step": 1},
+                ],
+            },
+            {
+                "id": "delivery",
+                "title": "交付",
+                "fields": [
+                    {"key": "deliver_audio", "label": "做完推回聊天", "type": "checkbox",
+                     "defaultValue": current.deliver_audio,
+                     "description": "当成她的语音发出来，不是只给个文件路径。"},
+                    {"key": "cache", "label": "复用做过的歌", "type": "checkbox",
+                     "defaultValue": current.cache,
+                     "description": "模型或贴合度变了会自动失效重做。"},
+                    {"key": "timeout", "label": "单首上限（秒）", "type": "number",
+                     "defaultValue": current.timeout, "min": 60, "max": 7200, "step": 60},
+                ],
+            },
+            {
+                "id": "runtime",
+                "title": "运行环境",
+                "description": "换机器才需要动这里。留空 app_root 就自动探测。",
+                "fields": [
+                    {"key": "character_name", "label": "角色名", "type": "text",
+                     "defaultValue": current.character_name},
+                    {"key": "app_root", "label": "流水线安装目录", "type": "text",
+                     "defaultValue": current.app_root, "span": "full",
+                     "placeholder": "里面要有 live/music_cover_pipeline.py"},
+                    {"key": "runner_python", "label": "跑流水线的解释器", "type": "text",
+                     "defaultValue": current.runner_python, "span": "full",
+                     "placeholder": "留空 = <app_root>/runtime/python"},
+                ],
+            },
+        ]
+
+    def _refresh_schema(self) -> None:
+        cached = getattr(self, "_schema_ref", None)
+        if not cached:
+            return
+        try:
+            fresh = self._settings_schema()
+        except Exception:  # noqa: BLE001
+            logger.exception("nanami_cover: 刷新设置页 schema 失败，沿用旧的")
+            return
+        if fresh and cached != fresh:
+            cached[:] = fresh
+
+    def _settings_values(self) -> dict[str, Any]:
+        # 宿主读页面时先调 load_values，再读 schema，所以在这里原地刷新模型列表：
+        # 新放进 data/models/rvc/ 的模型不用重载插件就能出现在下拉里。
+        self._refresh_schema()
+        cfg = self._store.get() if self._store else CoverSettings()
+        return {
+            "character_name": cfg.character_name,
+            "app_root": cfg.app_root,
+            "runner_python": cfg.runner_python,
+            "uvr": cfg.uvr,
+            "rvc": cfg.rvc,
+            "deecho": cfg.deecho,
+            "rvc_model": cfg.rvc_model,
+            "rvc_index": cfg.rvc_index,
+            "rvc_index_rate": cfg.rvc_index_rate,
+            "pitch_mode": cfg.pitch_mode,
+            "pitch_target_hz": cfg.pitch_target_hz,
+            "vocal_gain": cfg.vocal_gain,
+            "source": cfg.source,
+            "pick_index": cfg.pick_index,
+            "deliver_audio": cfg.deliver_audio,
+            "cache": cfg.cache,
+            "timeout": cfg.timeout,
+        }
+
+    def _settings_save(self, values: Any) -> None:
+        if self._store is None:
+            return
+
+        def _bool(key: str, default: bool) -> bool:
+            raw = values.get(key, default)
+            if isinstance(raw, str):
+                return raw.strip().lower() in ("1", "true", "yes", "on")
+            return bool(raw)
+
+        def _num(key: str, default: float, lo: float, hi: float) -> float:
+            try:
+                return max(lo, min(hi, float(values.get(key, default))))
+            except (TypeError, ValueError):
+                return default
+
+        patch = {
+            "character_name": str(values.get("character_name") or "").strip(),
+            "app_root": str(values.get("app_root") or "").strip(),
+            "runner_python": str(values.get("runner_python") or "").strip(),
+            "skip_uvr": not _bool("uvr", True),
+            "skip_rvc": not _bool("rvc", True),
+            "skip_deecho": not _bool("deecho", True),
+            "rvc_model": str(values.get("rvc_model") or "").strip(),
+            "rvc_index": str(values.get("rvc_index") or "").strip(),
+            "rvc_index_rate": round(_num("rvc_index_rate", 0.3, 0.0, 1.0), 3),
+            "vocal_gain": round(_num("vocal_gain", 1.0, 0.2, 3.0), 2),
+            "pitch_mode": str(values.get("pitch_mode") or "auto").strip().lower(),
+            "pitch_target_hz": round(_num("pitch_target_hz", 280.0, 100.0, 500.0), 1),
+            "source": str(values.get("source") or "bilibili").strip().lower(),
+            "pick_index": int(_num("pick_index", 0, 0, 7)),
+            "deliver_audio": _bool("deliver_audio", True),
+            "cache": _bool("cache", True),
+            "timeout": round(_num("timeout", 900.0, 60.0, 7200.0), 1),
+        }
+        self._store.save(patch)
+
+        # 缓存签名里带模型和贴合度，换了就得失效，否则会听到旧嗓子的成品
+        self._runner = CoverRunner(lambda: self._store.get())
+        logger.info("nanami_cover: 设置已更新（uvr=%s rvc=%s deecho=%s model=%s）",
+                    not patch["skip_uvr"], not patch["skip_rvc"], not patch["skip_deecho"],
+                    patch["rvc_model"])
+
     def _track(self, item_id: str, text: str) -> None:
         """吃日志：更新阶段，顺便把 B 站原标题抓下来（页面和台词都用它，比 BV 号好读）。"""
         if self._queue is not None:
@@ -320,6 +535,56 @@ class NanamiCoverPlugin(PluginBase):
         audio = _localize(job.final) if settings.deliver_audio else ""
         logger.info("nanami_cover: 排队推送成品 %s（audio=%s）", title, bool(audio))
         self._enqueue_playback(settings.character_name, speech, audio)
+
+
+def _installed_root(cfg: object) -> Path:
+    """模型目录相对谁：优先 settings 里的 app_root，留空就用插件所在安装。"""
+    raw = str(getattr(cfg, "app_root", "") or "").strip()
+    if raw:
+        path = Path(raw).expanduser()
+        if path.is_dir():
+            return path
+    return _app_root()
+
+
+def _display_path(path: Path, root: Path) -> str:
+    """能给下拉框用、也能直接喂给 runner 的路径：在 root 下面就用相对路径。"""
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return str(path)
+    try:
+        return resolved.relative_to(root.resolve()).as_posix()
+    except (ValueError, OSError):
+        return resolved.as_posix()
+
+
+def _model_choices(root: Path, current: str, suffix: str) -> list[dict[str, str]]:
+    """扫模型文件生成 select 选项。
+
+    `current` 即使磁盘上没有也保留一条，否则用户一进设置页保存，配置里的模型就被清空了
+    （模型文件放在别处、或者还没拷进来的时候很容易踩）。
+    """
+    text = str(current or "").strip()
+    dirs: list[Path] = [root / "data" / "models" / "rvc"]
+    if text:
+        probe = Path(text).expanduser()
+        dirs.append((probe if probe.is_absolute() else root / probe).parent)
+    found: dict[str, str] = {}
+    for dir_ in dirs:
+        try:
+            if not dir_.is_dir():
+                continue
+            for entry in sorted(dir_.iterdir()):
+                if entry.is_file() and entry.suffix.lower() == suffix:
+                    found.setdefault(_display_path(entry, root), entry.name)
+        except OSError:
+            continue
+    if text and text not in found:
+        found[text] = f"{Path(text).name}（配置里有，磁盘上没有）"
+    options: list[dict[str, str]] = [{"value": "", "label": "（不指定）"}]
+    options.extend({"value": value, "label": label} for value, label in found.items())
+    return options
 
 
 def _app_root() -> Path:

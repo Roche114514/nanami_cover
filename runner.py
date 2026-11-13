@@ -42,6 +42,35 @@ import traceback
 import unicodedata
 from pathlib import Path
 
+_FFMPEG_CACHE: str = ""
+
+
+def ffmpeg_bin(system_config: object | None = None) -> str:
+    """混音/转码用的 ffmpeg。
+
+    Windows 上装了 ffmpeg 就有 PATH，Mac 便携环境经常没有，所以顺序是：
+    宿主配置（music_cover_ffmpeg_exe）-> PATH -> imageio-ffmpeg 自带的那份副本。
+    """
+    global _FFMPEG_CACHE
+    configured = ""
+    if system_config is not None:
+        configured = str(getattr(system_config, "music_cover_ffmpeg_exe", "") or "").strip()
+    if configured and Path(configured).is_file():
+        _FFMPEG_CACHE = configured
+        return configured
+    if _FFMPEG_CACHE and Path(_FFMPEG_CACHE).is_file():
+        return _FFMPEG_CACHE
+    found = shutil.which("ffmpeg") or ""
+    if not found:
+        try:
+            import imageio_ffmpeg
+
+            found = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            found = "ffmpeg"
+    _FFMPEG_CACHE = found
+    return found
+
 AUDIO_SUFFIXES = {".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma"}
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -145,7 +174,7 @@ def to_wav(source: Path, target: Path) -> Path:
         return target
     target.parent.mkdir(parents=True, exist_ok=True)
     done = subprocess.run(
-        ["ffmpeg", "-y", "-i", str(source), "-vn", "-ac", "2", "-ar", "44100", str(target)],
+        [ffmpeg_bin(), "-y", "-i", str(source), "-vn", "-ac", "2", "-ar", "44100", str(target)],
         capture_output=True, text=True, errors="replace",
     )
     if done.returncode != 0 or not target.is_file():
@@ -487,7 +516,8 @@ def run_script(python: str, script: Path, args: list[str], cwd: Path) -> dict:
     return payload
 
 
-def mix(vocals: Path, instrumental: Path, final: Path, log_, vocal_gain: float = 1.0) -> Path:
+def mix(vocals: Path, instrumental: Path | None, final: Path, log_, vocal_gain: float = 1.0,
+        system_config: object | None = None) -> Path:
     """人声 + 伴奏。用 ffmpeg 混，不依赖 pydub 的版本差异。
 
     `normalize=0` 很关键：默认的 amix 会把每路都除以路数（两路就各降 6 dB），
@@ -495,12 +525,20 @@ def mix(vocals: Path, instrumental: Path, final: Path, log_, vocal_gain: float =
     """
     final.parent.mkdir(parents=True, exist_ok=True)
     gain = max(0.2, min(3.0, float(vocal_gain or 1.0)))
-    cmd = [
-        "ffmpeg", "-y", "-i", str(vocals), "-i", str(instrumental),
-        "-filter_complex",
-        f"[0:a]volume={gain}[v];[1:a][v]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[a]",
-        "-map", "[a]", "-ac", "2", "-ar", "44100", str(final),
-    ]
+    exe = ffmpeg_bin(system_config)
+    if instrumental is None:
+        # 没做人声分离就没有伴奏，直接把干声整成成品（只调增益，别叠音轨）
+        cmd = [
+            exe, "-y", "-i", str(vocals),
+            "-filter:a", f"volume={gain}", "-ac", "2", "-ar", "44100", str(final),
+        ]
+    else:
+        cmd = [
+            exe, "-y", "-i", str(vocals), "-i", str(instrumental),
+            "-filter_complex",
+            f"[0:a]volume={gain}[v];[1:a][v]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[a]",
+            "-map", "[a]", "-ac", "2", "-ar", "44100", str(final),
+        ]
     done = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
     if done.returncode != 0 or not final.is_file():
         raise RuntimeError(f"混音失败：{(done.stderr or '')[-300:]}")
@@ -599,20 +637,26 @@ def main(argv: list[str]) -> int:
         # （90 秒的歌：分进程 42s，融合 85s/168s 两次）。留着开关方便以后换大卡再试。
         fused = bool(request.get("fused", False))
 
-        # ① 分离
-        if not uvr_script.is_file():
-            raise FileNotFoundError(f"找不到 {uvr_script}")
-        model = str(getattr(system_config, "music_cover_uvr_model", "") or "3_HP-Vocal-UVR.pth")
-        model_dir = Path("data/models/uvr_models")
+        # ① 分离（可以关：关掉就整首当人声，不调 UVR，也不混伴奏）
+        vocals: Path
+        instrumental: Path | None = None
         uvr_out = job_dir / "separated"
-        emit(type="log", text="分离人声/伴奏…")
-        if fused:
-            vocals, instrumental = uvr_inprocess(audio, uvr_out, model, model_dir)
+        if bool(request.get("skip_uvr")):
+            vocals = audio
+            emit(type="log", text="已跳过人声分离（整首当人声，成品没有伴奏）")
         else:
-            run_script(sys.executable, uvr_script,
-                       ["--input", str(audio), "--output-dir", str(uvr_out), "--model", model], root)
-            vocals, instrumental = find_uvr_outputs(uvr_out)
-        emit(type="log", text=f"人声：{vocals.name}｜伴奏：{instrumental.name}")
+            if not uvr_script.is_file():
+                raise FileNotFoundError(f"找不到 {uvr_script}")
+            model = str(getattr(system_config, "music_cover_uvr_model", "") or "3_HP-Vocal-UVR.pth")
+            model_dir = Path("data/models/uvr_models")
+            emit(type="log", text="分离人声/伴奏…")
+            if fused:
+                vocals, instrumental = uvr_inprocess(audio, uvr_out, model, model_dir)
+            else:
+                run_script(sys.executable, uvr_script,
+                           ["--input", str(audio), "--output-dir", str(uvr_out), "--model", model], root)
+                vocals, instrumental = find_uvr_outputs(uvr_out)
+            emit(type="log", text=f"人声：{vocals.name}｜伴奏：{instrumental.name}")
 
         # ①.5 去混响/去延迟（FoxJoy DeEcho）——原项目里这是一步独立的模型，
         # MV 的人声带混响，不去掉的话 RVC 会把混响也一起"换声"，听起来发闷、发哑。
@@ -704,7 +748,7 @@ def main(argv: list[str]) -> int:
 
         # ③ 混音
         final = mix(converted, instrumental, job_dir / "final_mix.wav", log,
-                    vocal_gain=float(request.get("vocal_gain") or 1.0))
+                    vocal_gain=float(request.get("vocal_gain") or 1.0), system_config=system_config)
         (job_dir / "manifest.json").write_text(
             json.dumps(
                 {"title": title, "source_audio": str(audio), "vocals": str(vocals),

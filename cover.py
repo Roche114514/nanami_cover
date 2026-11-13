@@ -59,6 +59,18 @@ _ORDER_RE = re.compile(
 )
 
 
+def _skip_flag(raw: dict[str, Any], on_key: str, off_key: str, default_skip: bool) -> bool:
+    """把正开关（uvr/rvc/deecho）和老的 skip_* 统一成 skip_*。
+
+    设置页写正开关，老配置文件写 skip_*，两种都得认，不然用户升级插件就掉设置。
+    """
+    if on_key in raw and raw.get(on_key) is not None:
+        return not bool(raw.get(on_key))
+    if off_key in raw and raw.get(off_key) is not None:
+        return bool(raw.get(off_key))
+    return default_skip
+
+
 @dataclass(frozen=True)
 class CoverSettings:
     """插件设置（`settings.yaml`，热加载）。"""
@@ -72,6 +84,8 @@ class CoverSettings:
     # 音源：local（本地文件/直链）｜bilibili｜youtube
     source: str = "bilibili"
     pick_index: int = 0
+    # 三道模型处理各自可以单独关掉；关掉哪道就不调那个模型
+    skip_uvr: bool = False
     skip_rvc: bool = False
     # 换声用的 RVC 模型（相对 app_root 或绝对路径）。默认用作者自己训练的 XC5
     rvc_model: str = "data/models/rvc/XC5.pth"
@@ -95,6 +109,19 @@ class CoverSettings:
     # 完成时她说的话；{title} 会被换成歌名
     done_speech: str = "唱好了……《{title}》。你听着。"
 
+    # 设置页用的是正开关（开=调这个模型）；yaml 里写 uvr/rvc/deecho 或 skip_* 都认。
+    @property
+    def uvr(self) -> bool:
+        return not self.skip_uvr
+
+    @property
+    def rvc(self) -> bool:
+        return not self.skip_rvc
+
+    @property
+    def deecho(self) -> bool:
+        return not self.skip_deecho
+
     @staticmethod
     def from_dict(raw: dict[str, Any]) -> "CoverSettings":
         base = CoverSettings()
@@ -108,12 +135,13 @@ class CoverSettings:
             runner_python=str(raw.get("runner_python") or "").strip(),
             source=source,
             pick_index=max(0, min(7, int(raw.get("pick_index", base.pick_index) or 0))),
-            skip_rvc=bool(raw.get("skip_rvc", base.skip_rvc)),
+            skip_uvr=_skip_flag(raw, "uvr", "skip_uvr", base.skip_uvr),
+            skip_rvc=_skip_flag(raw, "rvc", "skip_rvc", base.skip_rvc),
             rvc_model=str(raw.get("rvc_model") or base.rvc_model).strip(),
             rvc_index=str(raw.get("rvc_index") or base.rvc_index).strip(),
             rvc_index_rate=max(0.0, min(1.0, float(raw.get("rvc_index_rate", base.rvc_index_rate) or 0.0))),
             vocal_gain=max(0.2, min(3.0, float(raw.get("vocal_gain", base.vocal_gain) or 1.0))),
-            skip_deecho=bool(raw.get("skip_deecho", base.skip_deecho)),
+            skip_deecho=_skip_flag(raw, "deecho", "skip_deecho", base.skip_deecho),
             cache=bool(raw.get("cache", base.cache)),
             pitch_mode=str(raw.get("pitch_mode") or base.pitch_mode).strip().lower(),
             pitch_target_hz=float(raw.get("pitch_target_hz", base.pitch_target_hz) or base.pitch_target_hz),
@@ -153,12 +181,90 @@ class SettingsStore:
         return self._settings
 
 
+    # ── 写回 ────────────────────────────────────────────────────────────
+    def save(self, values: dict[str, Any]) -> None:
+        """把设置写回 settings.yaml。
+
+        不用 yaml.safe_dump：那会把注释和顺序全冲掉，而这份文件的注释就是说明书。
+        所以按行改：找到顶层 `key:` 就换值，保留缩进和行尾注释；找不到就追加。
+        """
+        path = self._path
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            text = ""
+        lines = text.splitlines()
+        for key, value in _flatten_settings(values).items():
+            lines = _set_scalar(lines, key, _yaml_scalar(value))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+        self._mtime = -1.0
+        logger.info("nanami_cover: 设置已保存 %s", path)
+
+
+# 设置页能写的顶层键。嵌套段（mind: 之类）一律不碰。
+_SETTING_KEYS: tuple[str, ...] = (
+    "enabled",
+    "character_name",
+    "app_root",
+    "runner_python",
+    "source",
+    "pick_index",
+    "skip_uvr",
+    "skip_rvc",
+    "skip_deecho",
+    "rvc_model",
+    "rvc_index",
+    "rvc_index_rate",
+    "vocal_gain",
+    "pitch_mode",
+    "pitch_target_hz",
+    "pitch_max_shift",
+    "cache",
+    "timeout",
+    "deliver_audio",
+    "done_speech",
+)
+
+
+def _flatten_settings(values: dict[str, Any]) -> dict[str, Any]:
+    """只留本插件认识的顶层键，避免把页面上的临时字段写进配置。"""
+    return {key: values[key] for key in _SETTING_KEYS if key in values}
+
+
+def _yaml_scalar(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def _set_scalar(lines: list[str], key: str, rendered: str) -> list[str]:
+    """替换顶层 `key: value`，保留缩进与行尾注释；没有这个键就追加到最后。"""
+    pattern = re.compile(r"^(\s*)" + re.escape(key) + r":(\s*)(.*)$")
+    for index, line in enumerate(lines):
+        found = pattern.match(line)
+        if not found:
+            continue
+        tail = found.group(3)
+        comment = ""
+        hash_at = tail.find(" #")
+        if hash_at >= 0:
+            comment = tail[hash_at:]
+        lines[index] = f"{found.group(1)}{key}: {rendered}{comment}"
+        return lines
+    lines.append(f"{key}: {rendered}")
+    return lines
+
+
 @dataclass
 class CoverJob:
     query: str
     source: str
     pick_index: int
-    skip_rvc: bool
+    skip_uvr: bool = False
+    skip_rvc: bool = False
     model: str = ""
     index: str = ""
     index_rate: float = 0.3
@@ -316,6 +422,7 @@ class CoverRunner:
             query=query,
             source=(source or cfg.source),
             pick_index=cfg.pick_index if pick_index is None else pick_index,
+            skip_uvr=cfg.skip_uvr,
             skip_rvc=cfg.skip_rvc if skip_rvc is None else skip_rvc,
             model=cfg.rvc_model,
             index=cfg.rvc_index,
@@ -336,7 +443,8 @@ class CoverRunner:
              on_done: Callable[[CoverJob], None], on_log: Callable[[str], None] | None = None) -> None:
         request = json.dumps(
             {"query": job.query, "source": job.source, "pick_index": job.pick_index,
-             "skip_rvc": job.skip_rvc, "model": job.model, "index": job.index,
+             "skip_uvr": job.skip_uvr, "skip_rvc": job.skip_rvc,
+             "model": job.model, "index": job.index,
              "vocal_gain": job.vocal_gain, "skip_deecho": job.skip_deecho,
              "index_rate": job.index_rate, "work_dir": job.work_dir,
              "pitch_mode": job.pitch_mode, "pitch_target": job.pitch_target,
