@@ -1,0 +1,9 @@
+# 插件本体只用到标准库 + pygame（放歌用）；重活（torch / audio-separator / rvc）不在这个进程里跑。
+#
+# 按 PLUGIN_DEVELOPER_GUIDE.md「Plugin dependencies」的要求：这份文件在**安装/更新插件时**执行一次，
+# 已经满足的行会被跳过。所以这里只写"宿主没有就必须装"的东西，且尽量宽松。
+#
+# 注意：这里**故意不写 torch / audio-separator / rvc-python**。
+# 它们由"跑流水线的那套安装"提供（见 README 的「依赖与模型」一节），
+# 插件通过 `runner_python` 指过去，而不是把 3GB 的东西塞进宿主进程。
+pygame>=2.0

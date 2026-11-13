@@ -37,6 +37,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading      # run_script / run_sep_subprocess 的心跳线程要用（漏了就是 NameError）
 import time
 import traceback
 import unicodedata
@@ -127,8 +128,13 @@ def patched_bilibili_search(query: str, limit: int = 8) -> list[dict]:
 
     kept = _filter_clean(out)
     dropped = [it for it in out if it not in kept]
-    for it in dropped[:5]:
-        log(f"  跳过（live/DJ 版）：{it['title'][:40]}")
+    instrumental = set(_instrumental_hits(dropped))
+    for it in dropped[:6]:
+        title = str(it.get("title") or "")
+        reason = "纯伴奏" if title in instrumental else "live/DJ 版"
+        log(f"  跳过（{reason}）：{title[:40]}")
+    if not dropped:
+        log("  候选里没有 live/DJ/伴奏版，直接用")
     return kept[:limit]
 
 
@@ -201,6 +207,16 @@ _DJ_BLOCKLIST = [
 ]
 
 
+# 纯伴奏 / 卡拉OK 版：没有主唱，换声出来就是空洞的"哼"，白做一首（2026-11-13 实测点到过）。
+# 注意"伴唱/和声"也一起挡——那是垫底的伴唱轨，不是主唱。
+_INSTRUMENTAL_BLOCKLIST = [
+    "伴奏", "純伴奏", "纯伴奏", "伴唱", "和声伴奏", "无伴奏",
+    "off vocal", "off-vocal", "offvocal", "inst ver", "inst.", "instrumental",
+    "karaoke", "カラオケ", "インスト", "オフボーカル", "没有主唱",
+    "去人声", "消音版", "无人声版", "只剩伴奏", "backing track", "minus one",
+]
+
+
 def _filter_by(items: list[dict], blocklist: list[str]) -> list[dict]:
     """命中的剔掉；**全被剔光就退回原列表**（照原项目的写法：宁可给个 live 版，也别给空）。"""
     clean = [it for it in items if not any(kw in str(it.get("title") or "").lower() for kw in blocklist)]
@@ -208,7 +224,14 @@ def _filter_by(items: list[dict], blocklist: list[str]) -> list[dict]:
 
 
 def _filter_clean(items: list[dict]) -> list[dict]:
-    return _filter_by(_filter_by(items, _LIVE_BLOCKLIST), _DJ_BLOCKLIST)
+    return _filter_by(_filter_by(_filter_by(items, _LIVE_BLOCKLIST), _DJ_BLOCKLIST),
+                      _INSTRUMENTAL_BLOCKLIST)
+
+
+def _instrumental_hits(items: list[dict]) -> list[str]:
+    """哪些标题是纯伴奏（只用于日志，方便核对闸门有没有生效）。"""
+    return [str(it.get("title") or "") for it in items
+            if any(kw in str(it.get("title") or "").lower() for kw in _INSTRUMENTAL_BLOCKLIST)]
 
 
 _BILI_SESSION = None
@@ -394,19 +417,27 @@ def _download_stream(session, stream: str, target: Path, page_url: str) -> int:
 # 实测 uvr_runner 冷启 4.6s、deecho_runner 4.6s、rvc_runner 7.1s——
 # 一首歌光"启动"就烧掉 15 秒左右。融合后只付一次。
 def plan_pitch(median_hz: float, target_hz: float, max_shift: int,
-               band: tuple[float, float] = (170.0, 450.0)) -> int:
-    """舒适带内不动；带外才移调。
+               band: tuple[float, float] = (170.0, 450.0),
+               max_down: int = 2, max_up: int = 5) -> int:
+    """舒适带内不动；带外只"微调"，绝不把整首往下压。
 
-    为什么不"一律拉到目标"：XC5 是用花泽香菜的歌训的，她的舒适区本来就宽
-    （170–450Hz 都唱得动）。一律往下拉会把本来好好的歌压低，听着就是"太低了"。
-    只有差得太远（初音那种 700+、或男声 140）才值得移。
+    为什么不按目标一路拉：源中位 511 Hz 的歌，按 300 Hz 目标算就是 **-10 半音**，
+    整首被压到低音区，副歌的高音全没了（2026-11-13 实测，主人原话"高音反而被压得很低"）。
+
+    现在的规矩：
+      * 带内（170–450）→ 不移；
+      * 偏高 → 最多下移 `max_down`（默认 2 半音），保留原调的高音；
+      * 偏低 → 最多上移 `max_up`（默认 5 半音），别把男声硬拽成女声。
     """
     if median_hz <= 0:
         return 0
     low, high = band
     if low <= median_hz <= high:
         return 0
-    return choose_pitch(median_hz, target_hz, max_shift)
+    needed = choose_pitch(median_hz, target_hz, max_shift)
+    if median_hz > high:
+        return -min(max(0, int(max_down)), abs(min(0, needed)))
+    return min(max(0, int(max_up)), max(0, needed))
 
 
 def transpose_audio(source: Path, target: Path, semitones: int, ffmpeg: str) -> Path:
@@ -490,16 +521,15 @@ def dereverb_with_separator(
     model_name: str,
     model_dir: Path,
 ) -> Path:
-    from audio_separator.separator import Separator
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    sep = Separator(output_dir=str(out_dir), model_file_dir=str(model_dir))
     emit(type="log", text=f"去混响（audio-separator）：{model_name}")
-    sep.load_model(model_filename=model_name)
-    produced = sep.separate(str(source)) or []
-    # audio-separator 返回的是**文件名**（相对 output_dir），不是绝对路径；
-    # 而且两个 stem 都带 "Vocals" 字样——只能靠 noreverb 判别，别用 vocals 兜底（实测挑错过）。
-    files = [Path(one) if Path(one).is_absolute() else (out_dir / Path(one).name) for one in produced]
+    roomy, note = _gpu_headroom(3200)
+    emit(type="log", text=f"  显存预检：{note}" + ("" if roomy else " → 用省显存参数（会慢一些）"))
+    files_from_script = run_sep_subprocess("dereverb", source, out_dir, model_name, model_dir,
+                                          timeout=1800.0, lean=not roomy)
+    produced = files_from_script
+    sep = None          # 下面统一按 files/produced 处理
+    # 子进程已经把路径都拼好了（绝对路径）；这里只挑干声。
+    files = [Path(one) for one in produced]
     emit(type="log", text="去混响产物：" + ", ".join(one.name for one in files))
     for path in files:
         if "noreverb" in path.name.lower() and path.is_file():
@@ -514,32 +544,220 @@ def dereverb_with_separator(
     raise RuntimeError(f"去混响没有产出干声：{[one.name for one in files]}")
 
 
-def dereverb_model_choices(root: Path, current: str = "") -> list[dict[str, str]]:
-    """设置页下拉用：把常见的去混响模型列出来（能扫描到本地文件的标一下）。"""
-    known = [
-        ("", "不做去混响"),
-        ("dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt",
-         "Roformer 温和版（anvuew，推荐）"),
-        ("dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt", "Roformer 标准版（anvuew）"),
-        ("UVR-DeEcho-DeReverb", "VR UVR-DeEcho-DeReverb（FoxJoy）"),
-        ("UVR-De-Reverb", "VR UVR-De-Reverb（aufr33）"),
-        ("MDX23C-De-Reverb", "MDX23C De-Reverb（aufr33）"),
-    ]
-    # 能扫到本地文件的标一下「已下载」，省得用户猜哪个要等 900MB
-    def _mark(value: str, label: str) -> str:
-        if not value:
-            return label
-        candidates = [root / value]
-        for folder in ("data/models/uvr_models", "data/models/uvr_deecho"):
-            candidates.append(root / folder / value)
-            candidates.append(root / folder / f"{value}.pth")
-            candidates.append(root / folder / f"{value}.ckpt")
-        return f"{label}（已下载）" if any(one.is_file() for one in candidates) else f"{label}（需下载）"
+DEREVERB_CATALOG: tuple[tuple[str, str, str, str], ...] = (
+    ("dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt",
+     "Roformer 温和", "最自然", "慢"),
+    ("dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt", "Roformer 标准", "更彻底", "慢"),
+    ("MDX23C-De-Reverb", "MDX23C", "一般", "中"),
+    ("UVR-DeEcho-DeReverb", "FoxJoy", "削得狠", "快"),
+    ("UVR-De-Reverb", "VR DeReverb", "一般", "快"),
+)
 
-    options = [{"value": value, "label": _mark(value, label)} for value, label in known]
+
+def dereverb_model_choices(root: Path, current: str = "") -> list[dict[str, str]]:
+    """设置页下拉：去混响模型，同样标质量与速度。"""
+
+    def _downloaded(value: str) -> bool:
+        folders = [root / "data" / "models" / "uvr_models", root / "data" / "models" / "uvr_deecho"]
+        folders += [Path(hint) for hint in MODEL_DIR_HINTS]
+        candidates = [root / value]
+        for folder in folders:
+            for suffix in ("", ".pth", ".ckpt"):
+                candidates.append(folder / f"{value}{suffix}")
+        return any(one.is_file() for one in candidates)
+
+    options = [{"value": "", "label": "不做去混响（录音室源可以关）"}]
+    options += [
+        {
+            "value": value,
+            "label": _model_label(name, quality, speed, downloaded=_downloaded(value)),
+        }
+        for value, name, quality, speed in DEREVERB_CATALOG
+    ]
     if current and all(option["value"] != current for option in options):
-        options.insert(1, {"value": current, "label": current})
+        options.insert(1, {
+            "value": current,
+            "label": _model_label(current, "自定义", "未知", downloaded=_downloaded(current)),
+        })
     return options
+
+
+class StageTimer:
+    """记每一步的墙钟耗时，最后一行把账算清楚（不然只能说"感觉慢"）。"""
+
+    def __init__(self) -> None:
+        import time as _time
+
+        self._time = _time
+        self.started = _time.time()
+        self._last = self.started
+        self.rows: list[tuple[str, float]] = []
+
+    def mark(self, name: str) -> None:
+        now = self._time.time()
+        self.rows.append((name, now - self._last))
+        self._last = now
+
+    def summary(self) -> str:
+        total = self._time.time() - self.started
+        body = "｜".join(f"{name} {seconds:.1f}s" for name, seconds in self.rows)
+        return f"耗时明细：{body}｜合计 {total:.1f}s"
+
+
+def _no_window() -> dict:
+    """Windows 上别弹出黑框（子进程用）。"""
+    import os as _os
+
+    if _os.name != "nt":
+        return {}
+    import subprocess as _sp
+
+    return {"creationflags": getattr(_sp, "CREATE_NO_WINDOW", 0x08000000)}
+
+
+# ── audio-separator 的统一调用（子进程）─────────────────────────────────────
+def _sep_script() -> Path:
+    return Path(__file__).resolve().parent / "sep_runner.py"
+
+
+class HeavyLock:
+    """跨进程互斥：同一时刻只允许一个"重活"（分离/去混响/换声）在跑。
+
+    为什么要它：插件自己的队列是串行的，但**手动跑一次 CLI**（或重开一个会话）
+    就会变成两个 913MB 模型同时抢 8GB 显存——实测 GPU 直接 100%/7.7GB，
+    两边都慢十几倍，看起来就是"卡住"。
+    """
+
+    def __init__(self, path: Path, timeout: float = 1800.0) -> None:
+        self.path = Path(path)
+        self.timeout = timeout
+        self._held = False
+
+    def __enter__(self) -> "HeavyLock":
+        import time as _time
+
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        started = _time.time()
+        while True:
+            try:
+                handle = open(self.path, "x")
+                handle.write(str(__import__("os").getpid()) + chr(10))
+                handle.close()
+                self._held = True
+                return self
+            except FileExistsError:
+                # 老锁没人清（进程被杀）：超过 stale 时间就抢过来
+                try:
+                    age = _time.time() - self.path.stat().st_mtime
+                    if age > 6 * 3600:
+                        self.path.unlink(missing_ok=True)
+                        continue
+                except OSError:
+                    pass
+                if _time.time() - started > self.timeout:
+                    raise RuntimeError("等另一个重任务等太久了（6 分钟），先不跑")
+                emit(type="log", text="  另一个重任务在跑，等它结束…")
+                _time.sleep(10)
+
+    def __exit__(self, *exc_info) -> None:
+        if self._held:
+            try:
+                self.path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._held = False
+
+
+def run_sep_subprocess(
+    mode: str,
+    source: Path,
+    out_dir: Path,
+    model: str,
+    model_dir: Path,
+    *,
+    timeout: float = 1800.0,
+    heartbeat: float = 20.0,
+    lean: bool = False,
+) -> list[Path]:
+    """跑 sep_runner.py，返回产物路径列表。期间每 heartbeat 秒吐一行心跳。"""
+    import subprocess
+    import threading
+    import time as _time
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [sys.executable, str(_sep_script()),
+           "--mode", mode, "--input", str(source), "--output-dir", str(out_dir),
+           "--model", model, "--timeout", str(timeout)]
+    if model_dir:
+        cmd.extend(["--model-dir", str(model_dir)])
+    if lean:
+        # 显存被宿主占满时：窗口小一点、重叠少一点，速度换质量（默认不动）
+        cmd.extend(["--segment-size", "128", "--overlap", "2"])
+
+    # stderr 必须并进 stdout：audio-separator 用 tqdm 往 stderr 刷进度条，
+    # 我们只读 stdout 的话，64KB 管道一满子进程就卡死在 write 上——
+    # 表现就是"模型明明算完了（文件都写出来了），父进程还在等"。
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        encoding="utf-8", errors="replace", bufsize=1, **_no_window(),
+    )
+    started = _time.time()
+    stop = threading.Event()
+
+    def _watch() -> None:
+        while not stop.wait(heartbeat):
+            emit(type="log", text=f"  仍在推理（已 {_time.time() - started:.0f}s）…")
+
+    watcher = threading.Thread(target=_watch, daemon=True)
+    watcher.start()
+
+    payload: dict = {}
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        line = line.strip()
+        if not line.startswith("{"):
+            # tqdm 进度条会刷出成百上千行，挑有信息量的记
+            if line and chr(13) not in line and len(line) <= 120 and "%|" not in line:
+                emit(type="log", text=line)
+            continue
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        if data.get("status") == "log":
+            emit(type="log", text=f"  {data.get('message')}")
+        elif data.get("status") == "ok":
+            payload = data
+        elif data.get("status") == "error":
+            payload = data
+    stop.set()
+    try:
+        code = proc.wait(timeout=max(5.0, timeout - (_time.time() - started)))
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        raise RuntimeError(f"{mode} 超时（>{int(timeout)}s），已杀掉子进程")
+    if code != 0 or payload.get("status") != "ok":
+        raise RuntimeError(payload.get("message") or f"{mode} 退出码 {code}")
+    files = [Path(one) for one in payload.get("files") or []]
+    emit(type="log", text=f"  {mode} 用时 {payload.get('elapsed', '?')}s，产物 {len(files)} 个")
+    return files
+
+
+def _gpu_headroom(need_mb: int = 2500) -> tuple[bool, str]:
+    """起大模型前先看看显存够不够（宿主自己的 TTS/LLM 常年占着几个 G）。"""
+    """起大模型前先看看显存够不够，别等它无声无息地消失。"""
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return True, "无 CUDA（走 CPU）"
+        free, total = torch.cuda.mem_get_info()
+        free_mb = free / 1048576
+        if free_mb < need_mb:
+            return False, f"显存只剩 {free_mb:.0f} MB（大模型要 ~{need_mb} MB）"
+        return True, f"显存空闲 {free_mb:.0f} MB"
+    except Exception:  # noqa: BLE001
+        return True, "查不到显存（跳过预检）"
 
 
 # ── 分离（人声 / 伴奏）：audio-separator 通道，可换成 Roformer 族 ────────────
@@ -556,14 +774,11 @@ def separate_with_separator(
     model_dir: Path,
 ) -> tuple[Path, Path]:
     """用 audio-separator 的任意两轨模型分离 → (人声, 伴奏)。"""
-    from audio_separator.separator import Separator
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    sep = Separator(output_dir=str(out_dir), model_file_dir=str(model_dir))
     emit(type="log", text=f"分离人声/伴奏（audio-separator）：{model_name}")
-    sep.load_model(model_filename=model_name)
-    produced = sep.separate(str(audio)) or []
-    files = [Path(one) if Path(one).is_absolute() else (out_dir / Path(one).name) for one in produced]
+    roomy, note = _gpu_headroom(3200)
+    emit(type="log", text=f"  显存预检：{note}" + ("" if roomy else " → 用省显存参数（会慢一些）"))
+    files = run_sep_subprocess("separate", audio, out_dir, model_name, model_dir,
+                               timeout=1800.0, lean=not roomy)
     emit(type="log", text="分离产物：" + ", ".join(one.name for one in files))
 
     def pick(kind: str) -> Path | None:
@@ -589,26 +804,48 @@ def separate_with_separator(
     return vocals, instrumental
 
 
+# 名字 · 质量 · 速度（短标签，避免下拉里被截断）
+def _model_label(name: str, quality: str, speed: str, *, downloaded: bool | None) -> str:
+    label = f"{name} · {quality} · {speed}"
+    # 用短记号，别让"（已下载）"这种把标签再撑长一截
+    if downloaded is True:
+        return label + " ✓"
+    if downloaded is False:
+        return label + " ⬇"
+    return label
+
+
+SEPARATOR_CATALOG: tuple[tuple[str, str, str, str], ...] = (
+    ("vocals_mel_band_roformer.ckpt", "MelBand Roformer", "最干净", "慢"),
+    ("melband_roformer_big_beta4.ckpt", "MelBand Beta4", "很干净", "中"),
+    ("model_bs_roformer_ep_317_sdr_12.9755.ckpt", "BS-Roformer", "很干净", "中"),
+    ("htdemucs_ft.yaml", "htdemucs_ft", "一般", "中"),
+    ("3_HP-Vocal-UVR.pth", "3_HP-Vocal", "一般", "快"),
+)
+
+
 def separator_model_choices(root: Path, current: str = "") -> list[dict[str, str]]:
-    """设置页下拉：常见两轨分离模型（公布的人声 SDR＋"已下载"标记）。"""
-    known = [
-        ("", "沿用 3_HP-Vocal-UVR（VR，老模型）"),
-        ("vocals_mel_band_roformer.ckpt",
-         "MelBand Roformer Vocals（Kimberley Jensen，SDR 12.6）"),
-        ("melband_roformer_big_beta4.ckpt", "MelBand Roformer Kim Big Beta 4 FT（SDR 12.5）"),
-        ("model_bs_roformer_ep_317_sdr_12.9755.ckpt", "BS-Roformer（Viperx，SDR 12.1）"),
-        ("UVR-MDX-NET-Inst_HQ_3.onnx", "MDX-Net Inst HQ3（体积小、老牌）"),
+    """设置页下拉：两轨分离模型，标签里直接写清质量与速度。"""
+
+    def _downloaded(value: str) -> bool:
+        # 模型可能放在好几个地方（设置里的 model_dir、app_root、插件本级），
+        # 只扫其中一处会全标成"需下载"（实测：明明下好了，下拉里全是 ⬇）。
+        candidates = [root / value, root / "data" / "models" / "uvr_models" / value]
+        candidates += [Path(hint) / value for hint in MODEL_DIR_HINTS]
+        return any(one.is_file() for one in candidates)
+
+    options = [
+        {
+            "value": value,
+            "label": _model_label(name, quality, speed, downloaded=_downloaded(value)),
+        }
+        for value, name, quality, speed in SEPARATOR_CATALOG
     ]
-
-    def _mark(value: str, label: str) -> str:
-        if not value:
-            return label
-        candidates = [root / value, root / "data/models/uvr_models" / value]
-        return f"{label}（已下载）" if any(one.is_file() for one in candidates) else f"{label}（需下载）"
-
-    options = [{"value": value, "label": _mark(value, label)} for value, label in known]
     if current and all(option["value"] != current for option in options):
-        options.insert(1, {"value": current, "label": _mark(current, current)})
+        options.insert(1, {
+            "value": current,
+            "label": _model_label(current, "自定义", "未知", downloaded=_downloaded(current)),
+        })
     return options
 
 
@@ -669,22 +906,59 @@ def run_script_raw(python: str, script: Path, args: list[str], cwd: Path, *, exp
         raise RuntimeError(f"{Path(script).name} 失败（退出码 {done.returncode}）：{detail}")
 
 
-def run_script(python: str, script: Path, args: list[str], cwd: Path) -> dict:
+def run_script(python: str, script: Path, args: list[str], cwd: Path, *,
+               timeout: float = 1800.0, heartbeat: float = 30.0) -> dict:
+    """跑 uvr_runner / rvc_runner，返回它最后那行 JSON。
+
+    为什么不用 `subprocess.run(capture_output=True)`：那条路要等 pipe **EOF** 才算完，
+    子进程的句柄一旦被别的进程（conhost / torch 内部进程）继承，EOF 就永远不来——
+    实测卡在这里：父进程 0% CPU 干等，子进程早就没了，界面看起来就是"卡死在换声"。
+    所以改成：stderr 并进 stdout、逐行读、带心跳、超时就杀。
+    """
     cmd = [python, str(script), *args]
     log("执行：" + " ".join([Path(script).name, *args]))
-    done = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, errors="replace")
+    proc = subprocess.Popen(
+        cmd, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", errors="replace", bufsize=1, **_no_window(),
+    )
+    started = time.time()
+    stop = threading.Event()
+
+    def _watch() -> None:
+        while not stop.wait(heartbeat):
+            emit(type="log", text=f"  仍在跑（{Path(script).name}，已 {time.time() - started:.0f}s）…")
+
+    threading.Thread(target=_watch, daemon=True).start()
+
     payload: dict = {}
-    for line in (done.stdout or "").splitlines():
+    tail: list[str] = []
+    assert proc.stdout is not None
+    for line in proc.stdout:
         line = line.strip()
-        if not line.startswith("{"):
+        if not line or chr(13) in line:
             continue
-        try:
-            payload = json.loads(line)
-        except ValueError:
+        if line.startswith("{"):
+            try:
+                payload = json.loads(line)
+            except ValueError:
+                pass
             continue
-    if done.returncode != 0 or str(payload.get("status") or "") != "ok":
-        detail = (done.stderr or done.stdout or "").strip()[-500:]
-        raise RuntimeError(f"{Path(script).name} 失败（退出码 {done.returncode}）：{detail}")
+        tail.append(line[:160])
+        if len(tail) > 40:
+            tail.pop(0)
+        if "%|" not in line and len(line) <= 160:
+            emit(type="log", text=f"  {line}")
+    stop.set()
+
+    remaining = max(5.0, timeout - (time.time() - started))
+    try:
+        code = proc.wait(timeout=remaining)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        raise RuntimeError(f"{Path(script).name} 超时（>{int(timeout)}s），已杀掉")
+    if code != 0 or str(payload.get("status") or "") != "ok":
+        detail = " | ".join(tail[-3:]) or "（没有输出）"
+        raise RuntimeError(f"{Path(script).name} 失败（退出码 {code}）：{detail}")
     return payload
 
 
@@ -774,6 +1048,8 @@ def main(argv: list[str]) -> int:
         emit(type="error", message=f"读不到请求：{type(exc).__name__}: {exc}")
         return 2
 
+    timer = StageTimer()
+    heavy_lock = HeavyLock(Path(".heavy.lock"), timeout=1.0)   # 占位，真正的锁在下完载后拿
     try:
         from config.config_manager import ConfigManager
 
@@ -785,6 +1061,7 @@ def main(argv: list[str]) -> int:
         work_root.mkdir(parents=True, exist_ok=True)
 
         audio, title = resolve_source(root, system_config, request)
+        timer.mark("找音源")
         if audio is None:
             bvid = re.search(r"(BV[A-Za-z0-9]+)", title or "")
             label = bvid.group(1) if bvid else "remote"
@@ -804,6 +1081,11 @@ def main(argv: list[str]) -> int:
         else:
             audio = to_wav(audio, job_dir / "download" / "source.wav")
         emit(type="log", text=f"源音频：{audio}")
+
+        # 重活互斥：同一时刻只允许一个任务在这台机器上跑。
+        # 两个 913MB 的 Roformer 同时抢 8GB 显存会互相拖死（实测 GPU 100%/7.7GB，两边都慢十几倍）。
+        heavy_lock = HeavyLock(work_root / ".heavy.lock", timeout=360.0)
+        heavy_lock.__enter__()
 
         # 融合模式默认关：实测在 8GB 的笔记本卡上，三个模型挤在一个进程里反而更慢
         # （90 秒的歌：分进程 42s，融合 85s/168s 两次）。留着开关方便以后换大卡再试。
@@ -839,6 +1121,7 @@ def main(argv: list[str]) -> int:
                 vocals, instrumental = find_uvr_outputs(uvr_out)
             emit(type="log", text=f"人声：{vocals.name}｜伴奏：{instrumental.name}")
 
+        timer.mark("分离")
         # ①.5 去混响/去延迟（FoxJoy DeEcho）——原项目里这是一步独立的模型，
         # MV 的人声带混响，不去掉的话 RVC 会把混响也一起"换声"，听起来发闷、发哑。
         deecho_script = root / "live" / "deecho_runner.py"
@@ -878,6 +1161,7 @@ def main(argv: list[str]) -> int:
         else:
             emit(type="log", text="没找到 deecho_runner.py / 模型目录，跳过去混响")
 
+        timer.mark("去混响")
         # ② 换声
         # 注意：pitch 在这后面才可能被赋值，但混音那步要用它——先给个默认值，
         # 否则 skip_rvc 时会 UnboundLocalError（实测踩过）。
@@ -899,15 +1183,20 @@ def main(argv: list[str]) -> int:
             if str(request.get("pitch_mode") or "auto") == "auto" and not pitch:
                 target = float(request.get("pitch_target") or 280.0)
                 limit = int(request.get("pitch_max_shift") or 24)
+                max_down = int(request.get("pitch_max_down") or 2)
+                max_up = int(request.get("pitch_max_up") or 5)
                 median = estimate_median_f0(vocal_for_rvc)
                 if median > 0:
-                    pitch = plan_pitch(median, target, limit)
+                    pitch = plan_pitch(median, target, limit, max_down=max_down, max_up=max_up)
                     if pitch == 0:
                         emit(type="log", text=f"源人声中位 {median:.0f} Hz 落在舒适带 170–450 Hz 内"
                                               f" → 不移调（原调最自然）")
+                    elif median > 450:
+                        emit(type="log", text=f"源人声中位 {median:.0f} Hz 偏高 → 只降 {abs(pitch)} 半音"
+                                              f"（高音保留，不往下压；伴奏同步）")
                     else:
-                        emit(type="log", text=f"源人声中位 {median:.0f} Hz 超出舒适带"
-                                              f" → 移到 {target:.0f} Hz：{pitch:+d} 半音（伴奏同步移调）")
+                        emit(type="log", text=f"源人声中位 {median:.0f} Hz 偏低 → 升 {pitch} 半音"
+                                              f"（伴奏同步移调）")
                 else:
                     emit(type="log", text="估不出源音高，这次不移调")
             else:
@@ -950,6 +1239,7 @@ def main(argv: list[str]) -> int:
                 ], root)
 
         # ③ 混音
+        timer.mark("换声")
         # 人声被 RVC 移了调，伴奏必须跟着移——只移人声＝和声直接崩（"突然跑调"就是这么来的）
         instrumental_for_mix = instrumental
         if pitch != 0 and instrumental is not None:
@@ -966,14 +1256,28 @@ def main(argv: list[str]) -> int:
             json.dumps(
                 {"title": title, "source_audio": str(audio), "vocals": str(vocals),
                  "instrumental": str(instrumental), "converted_vocals": str(converted),
-                 "final_mix": str(final)},
+                 "final_mix": str(final),
+                 # 记下这次到底用了什么，方便以后对比"为什么这一版不一样"
+                 "separator_model": str(request.get("separator_model") or ""),
+                 "dereverb_model": str(request.get("dereverb_model") or ""),
+                 "rvc_model": str(request.get("model") or ""),
+                 "rvc_index_rate": request.get("index_rate"),
+                 "pitch": pitch,
+                 "vocal_gain": request.get("vocal_gain")},
                 ensure_ascii=False, indent=2,
             ),
             encoding="utf-8",
         )
+        timer.mark("混音")
+        heavy_lock.__exit__(None, None, None)
+        emit(type="log", text=timer.summary())
         emit(type="done", final=str(final), job_dir=str(job_dir))
         return 0
     except Exception as exc:  # noqa: BLE001
+        try:
+            heavy_lock.__exit__(None, None, None)   # 出错也要放锁，否则下次全卡住
+        except Exception:  # noqa: BLE001
+            pass
         traceback.print_exc(file=sys.stderr)
         emit(type="error", message=f"{type(exc).__name__}: {exc}")
         return 1

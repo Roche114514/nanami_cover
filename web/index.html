@@ -6,158 +6,492 @@
 <title>点歌台</title>
 <style>
   :root {
-    --bg: #fff6fa;
-    --card: #ffffff;
-    --ink: #4a3b44;
-    --muted: #9b8792;
-    --pink: #ec78a0;
-    --green: #4bbf8a;
-    --amber: #e0a13a;
-    --red: #d9534f;
-    --line: #f2e2ea;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #1e1a1d;
-      --card: #262228;
-      --ink: #ece4e8;
-      --muted: #9d8f97;
-      --line: #3a3339;
-    }
+    --bg: #131118;
+    --panel: #1c1924;
+    --panel-2: #241f2e;
+    --line: #2e2a3a;
+    --text: #efeaf6;
+    --muted: #9a93ad;
+    --pink: #ff8fb1;
+    --pink-soft: #ffb3c9;
+    --amber: #f0b866;
+    --green: #7fd6a5;
+    --red: #f08a8a;
+    --radius: 14px;
   }
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    padding: 18px;
-    background: var(--bg);
-    color: var(--ink);
-    font: 14px/1.6 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    min-height: 100vh;
+    background: radial-gradient(1100px 520px at 15% -10%, #2a2238 0%, var(--bg) 62%);
+    color: var(--text);
+    font: 14px/1.6 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    padding: 22px 16px 40px;
   }
-  h1 { font-size: 17px; margin: 0 0 4px; }
-  .hint { color: var(--muted); font-size: 12px; margin-bottom: 16px; }
-  .card {
-    background: var(--card);
-    border: 1px solid var(--line);
-    border-radius: 12px;
-    padding: 14px 16px;
-    margin-bottom: 14px;
-  }
-  .row { display: flex; align-items: center; gap: 10px; }
-  .grow { flex: 1; min-width: 0; }
-  .title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .meta { color: var(--muted); font-size: 12px; margin-top: 2px; }
-  .chip {
+  .shell { max-width: 720px; margin: 0 auto; }
+
+  header.bar { display: flex; align-items: baseline; gap: 10px; margin-bottom: 16px; }
+  header.bar h1 { font-size: 19px; margin: 0; letter-spacing: .5px; }
+  header.bar .ver { color: var(--muted); font-size: 11px; }
+  header.bar .live {
+    margin-left: auto;
     font-size: 11px;
-    padding: 2px 8px;
-    border-radius: 999px;
-    background: var(--line);
     color: var(--muted);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--line); }
+  .dot.on { background: var(--pink); box-shadow: 0 0 8px var(--pink); }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 16px;
+    margin-bottom: 12px;
+  }
+  .card.primary { background: linear-gradient(160deg, #251f31 0%, var(--panel) 70%); }
+
+  .head { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+  .head h2 { font-size: 12px; font-weight: 600; color: var(--muted); margin: 0; letter-spacing: .6px; }
+  .head .count {
+    background: var(--panel-2);
+    border: 1px solid var(--line);
+    color: var(--muted);
+    border-radius: 999px;
+    padding: 1px 9px;
+    font-size: 11px;
+  }
+  .head .spacer { flex: 1 1 auto; }
+
+  .now-title {
+    font-size: 17px;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .chip.running { background: #fde8f0; color: var(--pink); }
-  .chip.done { background: #e4f6ec; color: var(--green); }
-  .chip.failed { background: #fdeaea; color: var(--red); }
-  .chip.queued { background: #fdf3e0; color: var(--amber); }
-  .bar { height: 6px; border-radius: 999px; background: var(--line); overflow: hidden; margin-top: 8px; }
-  .bar > i { display: block; height: 100%; background: var(--pink); transition: width .4s ease; }
-  .empty { color: var(--muted); font-size: 13px; }
-  .stage { color: var(--pink); font-size: 12px; }
-  .path { font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); word-break: break-all; }
-  footer { color: var(--muted); font-size: 11px; margin-top: 6px; }
+  .now-sub { color: var(--muted); font-size: 12px; margin-top: 3px; }
+
+  .track { height: 6px; border-radius: 999px; background: var(--line); overflow: hidden; margin: 14px 0 6px; }
+  .track > i {
+    display: block;
+    height: 100%;
+    width: 0;
+    background: linear-gradient(90deg, var(--pink) 0%, var(--pink-soft) 100%);
+    transition: width .2s linear;
+  }
+  .timecode {
+    display: flex;
+    justify-content: space-between;
+    color: var(--muted);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  button {
+    border: 1px solid var(--line);
+    background: var(--panel-2);
+    color: var(--text);
+    border-radius: 10px;
+    padding: 7px 14px;
+    font-size: 13px;
+    cursor: pointer;
+    transition: border-color .15s, opacity .15s;
+  }
+  button:hover:not(:disabled) { border-color: var(--pink); }
+  button:disabled { opacity: .4; cursor: default; }
+  button.ghost { background: transparent; }
+  button.wide {
+    display: block;
+    width: 100%;
+    min-height: 42px;
+    margin-top: 14px;
+    font-size: 14px;
+    border-radius: 12px;
+  }
+  button.wide:not(:disabled):active { transform: translateY(1px); }
+
+  ul.list { list-style: none; margin: 0; padding: 0; }
+  ul.list li {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 9px 4px;
+    border-top: 1px solid rgba(255,255,255,.04);
+  }
+  ul.list li:first-child { border-top: 0; }
+  ul.list .idx { color: var(--muted); width: 20px; flex: 0 0 20px; font-variant-numeric: tabular-nums; }
+  ul.list .body { flex: 1 1 auto; min-width: 0; }
+  ul.list .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  ul.list .meta { color: var(--muted); font-size: 11px; margin-top: 2px; }
+
+  .chip {
+    flex: 0 0 auto;
+    font-size: 11px;
+    border-radius: 999px;
+    padding: 1px 9px;
+    border: 1px solid var(--line);
+    color: var(--muted);
+    background: var(--panel-2);
+    white-space: nowrap;
+  }
+  .chip.playing { color: var(--pink); border-color: rgba(255,143,177,.4); }
+  .chip.waiting { color: var(--amber); border-color: rgba(240,184,102,.35); }
+  .chip.ok { color: var(--green); border-color: rgba(127,214,165,.35); }
+  .chip.bad { color: var(--red); border-color: rgba(240,138,138,.35); }
+
+  .empty { color: var(--muted); font-size: 13px; padding: 6px 4px; }
+  .hidden { display: none !important; }
+
+  .hint { color: var(--muted); font-size: 12px; margin: -4px 0 14px; line-height: 1.7; }
+
+  footer.foot {
+    color: var(--muted);
+    font-size: 11px;
+    margin-top: 14px;
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .alert {
+    border: 1px solid rgba(240,138,138,.35);
+    background: rgba(240,138,138,.08);
+    color: var(--red);
+    border-radius: 10px;
+    padding: 8px 12px;
+    font-size: 12px;
+    margin-bottom: 12px;
+  }
 </style>
 </head>
 <body>
-<h1>点歌台</h1>
-<div class="hint">
-  对她说一句「唱一首 XX」就会排到这里。一次只做一首，做完的成品会作为她的语音出现在聊天里。
-</div>
+<div class="shell">
+  <header class="bar">
+    <h1>点歌台</h1>
+    <span class="ver" id="ver">v0.5</span>
+    <span class="live"><span class="dot" id="lamp"></span><span id="lamp-text">载入中…</span></span>
+  </header>
 
-<div class="card" id="now">
-  <div class="empty" id="now-empty">现在没有在做的歌。</div>
-</div>
+  <p class="hint">对她说「唱一首 XX」就会排到这里。一次只做一首；合成好的先进「待播放」，放完才进「播放记录」。</p>
 
-<div class="card">
-  <div class="row" style="margin-bottom:8px">
-    <div class="grow" style="font-weight:600;font-size:13px">排队中</div>
-    <span class="chip" id="queued-count">0</span>
-  </div>
-  <div id="queued"><div class="empty">队伍是空的。</div></div>
-</div>
+  <div class="alert hidden" id="alert"></div>
 
-<div class="card">
-  <div class="row" style="margin-bottom:8px">
-    <div class="grow" style="font-weight:600;font-size:13px">最近做完的</div>
-  </div>
-  <div id="recent"><div class="empty">还没有记录。</div></div>
-</div>
+  <section class="card primary">
+    <div class="head">
+      <h2>现在播放</h2>
+      <span class="spacer"></span>
+    </div>
+    <div class="now-title" id="now-title">没在放歌</div>
+    <div class="now-sub" id="now-sub">等她唱完一首，就会出现在这里</div>
+    <div class="track"><i id="now-fill"></i></div>
+    <div class="timecode"><span id="now-elapsed">0:00</span><span id="now-total">0:00</span></div>
+    <button id="skip" class="wide" disabled>⏭ 切歌</button>
+  </section>
 
-<footer id="stamp">载入中…</footer>
+  <section class="card">
+    <div class="head"><h2>待播放</h2><span class="count" id="wait-count">0</span></div>
+    <ul class="list" id="wait-list"><li class="empty">没有在排队的歌。</li></ul>
+  </section>
+
+  <section class="card">
+    <div class="head"><h2>合成中</h2><span class="spacer"></span><span class="chip" id="run-chip">空闲</span></div>
+    <div id="run-body"><div class="empty">现在没有在做的歌。</div></div>
+  </section>
+
+  <section class="card">
+    <div class="head"><h2>排队中</h2><span class="count" id="queue-count">0</span></div>
+    <ul class="list" id="queue-list"><li class="empty">队伍是空的。</li></ul>
+  </section>
+
+  <section class="card">
+    <div class="head"><h2>播放记录</h2><span class="count" id="played-count">0</span></div>
+    <ul class="list" id="played-list"><li class="empty">还没有放完的歌。</li></ul>
+  </section>
+
+  <section class="card hidden" id="fail-card">
+    <div class="head"><h2>合成失败</h2><span class="count" id="fail-count">0</span></div>
+    <ul class="list" id="fail-list"></ul>
+  </section>
+
+  <footer class="foot">
+    <span id="stamp">载入中…</span>
+    <span>页面版本 v0.5</span>
+  </footer>
+</div>
 
 <script>
-const STATE_TEXT = {
-  queued: "排队中",
-  running: "进行中",
-  done: "完成",
-  failed: "失败",
-  cancelled: "已取消",
-};
+"use strict";
 
-function esc(text) {
-  return String(text == null ? "" : text).replace(/[&<>"]/g, (one) => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;",
-  }[one]));
+const SNAPSHOT_URL = "./queue.json";
+const POLL_MS = 1000;
+
+const PLAYED_LABEL = { done: "已播完", skipped: "已切歌", stopped: "已停止" };
+const RUN_LABEL = { running: "进行中", queued: "排队中", done: "完成", failed: "失败", cancelled: "已取消" };
+
+const el = (id) => document.getElementById(id);
+
+function esc(value) {
+  return String(value == null ? "" : value).replace(/[&<>"]/g, (ch) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+  }[ch]));
 }
 
-function when(stamp) {
-  if (!stamp) return "";
-  const date = new Date(stamp * 1000);
-  return date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+function clock(seconds) {
+  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  const minutes = Math.floor(total / 60);
+  return minutes + ":" + String(total % 60).padStart(2, "0");
 }
 
-function itemCard(item, showBar) {
-  const state = item.state || "queued";
-  const chip = '<span class="chip ' + esc(state) + '">' + esc(STATE_TEXT[state] || state) + "</span>";
-  const stage = item.stage ? '<span class="stage">' + esc(item.stage) + "</span>" : "";
-  const message = item.message ? '<div class="meta">' + esc(item.message) + "</div>" : "";
-  const path = item.output ? '<div class="path">' + esc(item.output) + "</div>" : "";
-  const bar = showBar && state === "running"
-    ? '<div class="bar"><i style="width:' + Math.round((item.progress || 0) * 100) + '%"></i></div>'
-    : "";
-  return '<div class="row" style="align-items:flex-start;margin-bottom:10px">'
-    + '<div class="grow"><div class="title">' + esc(item.title || "(未命名)") + "</div>"
-    + '<div class="meta">' + stage + (stage && item.source ? " · " : "") + esc(item.source || "")
-    + " · " + esc(when(item.started_at || item.queued_at)) + "</div>"
-    + message + path + bar + "</div>" + chip + "</div>";
+function at(stamp) {
+  const value = Number(stamp);
+  if (!value) {
+    return "";
+  }
+  return new Date(value * 1000).toLocaleTimeString("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+function rows(listEl, items, render, emptyText) {
+  if (!items.length) {
+    listEl.innerHTML = '<li class="empty">' + esc(emptyText) + "</li>";
+    return;
+  }
+  listEl.innerHTML = items.map(render).join("");
+}
+
+function simpleRow(item, index, chipText, chipClass, metaText) {
+  return "<li>"
+    + (index == null ? "" : '<span class="idx">' + (index + 1) + "</span>")
+    + '<div class="body"><div class="name">' + esc(item.title || "(未命名)") + "</div>"
+    + (metaText ? '<div class="meta">' + metaText + "</div>" : "")
+    + "</div>"
+    + '<span class="chip ' + chipClass + '">' + esc(chipText) + "</span>"
+    + "</li>";
+}
+
+let playingTitle = "";
+
+function renderPlayer(playback) {
+  const current = playback.current;
+  const waiting = playback.waiting || [];
+  const played = (playback.recent || []).slice().reverse();
+
+  const title = el("now-title");
+  const sub = el("now-sub");
+  const fill = el("now-fill");
+  const elapsed = el("now-elapsed");
+  const total = el("now-total");
+  const skip = el("skip");
+
+  if (!current) {
+    title.textContent = "没在放歌";
+    sub.textContent = "等她唱完一首，就会出现在这里";
+    fill.style.width = "0%";
+    elapsed.textContent = "0:00";
+    total.textContent = "0:00";
+    skip.disabled = true;
+    playingTitle = "";
+  } else {
+    const length = Number(current.duration) || 0;
+    const paused = current.state === "paused";
+    // 服务端每秒推一次 position；两次之间用本地时间补一点，进度条不会一顿一顿的
+    let position = Number(current.position) || 0;
+    if (!paused && current.updatedAt) {
+      position += Math.max(0, Date.now() / 1000 - Number(current.updatedAt));
+    }
+    title.textContent = current.title || "(未命名)";
+    sub.textContent = paused ? "已暂停" : "正在播放";
+    fill.style.width = length > 0 ? Math.min(100, position / length * 100) + "%" : "0%";
+    elapsed.textContent = clock(position);
+    total.textContent = length > 0 ? clock(length) : "—";
+    skip.disabled = false;
+    playingTitle = current.title || "";
+  }
+
+  el("wait-count").textContent = String(waiting.length);
+  rows(el("wait-list"), waiting, (item, index) => {
+    const length = Math.round(Number(item.duration) || 0);
+    const meta = (length > 0 ? "时长 " + length + " 秒 · " : "") + "加入于 " + esc(at(item.queued_at));
+    return simpleRow(item, index, "待播放", "waiting", meta);
+  }, "没有在排队的歌。");
+
+  el("played-count").textContent = String(played.length);
+  rows(el("played-list"), played, (item) => {
+    const state = item.state || "done";
+    const chip = PLAYED_LABEL[state] || state;
+    const cls = state === "done" ? "ok" : "waiting";
+    return simpleRow(item, null, chip, cls, esc(at(item.finished_at || item.started_at)));
+  }, "还没有放完的歌。");
+}
+
+function renderPipeline(data) {
+  const running = data.running;
+  const queued = data.queued || [];
+  const recent = data.recent || [];
+
+  const chip = el("run-chip");
+  const body = el("run-body");
+  if (running) {
+    chip.textContent = RUN_LABEL[running.state] || "进行中";
+    chip.className = "chip playing";
+    const progress = Math.round((Number(running.progress) || 0) * 100);
+    body.innerHTML = '<div class="now-title">' + esc(running.title || "(未命名)") + "</div>"
+      + '<div class="now-sub">' + esc(running.stage || "准备")
+      + (running.source ? " · " + esc(running.source) : "") + "</div>"
+      + '<div class="track"><i style="width:' + progress + '%"></i></div>'
+      + '<div class="timecode"><span>' + progress + "%</span><span>"
+      + esc(at(running.started_at || running.queued_at)) + "</span></div>"
+      + (running.message ? '<div class="now-sub">' + esc(running.message) + "</div>" : "");
+  } else {
+    chip.textContent = "空闲";
+    chip.className = "chip";
+    body.innerHTML = '<div class="empty">现在没有在做的歌。</div>';
+  }
+
+  el("queue-count").textContent = String(queued.length);
+  rows(el("queue-list"), queued, (item, index) => {
+    const meta = [item.stage || "排队中", item.source || "", esc(at(item.queued_at))]
+      .filter(Boolean).join(" · ");
+    return simpleRow(item, index, "排队中", "waiting", meta);
+  }, "队伍是空的。");
+
+  const failed = recent.filter((one) => one.state === "failed").reverse();
+  const failCard = el("fail-card");
+  if (failed.length) {
+    failCard.classList.remove("hidden");
+    el("fail-count").textContent = String(failed.length);
+    rows(el("fail-list"), failed, (item) => {
+      const reason = item.message ? esc(item.message) : "没出成品";
+      return simpleRow(item, null, "失败", "bad", reason);
+    }, "");
+  } else {
+    failCard.classList.add("hidden");
+  }
+
+  const lamp = el("lamp");
+  const lampText = el("lamp-text");
+  if (running) {
+    lamp.classList.add("on");
+    lampText.textContent = "合成中 · " + (running.stage || "准备");
+  } else if (playingTitle) {
+    lamp.classList.add("on");
+    lampText.textContent = "正在播放";
+  } else {
+    lamp.classList.remove("on");
+    lampText.textContent = "空闲";
+  }
 }
 
 async function refresh() {
   try {
-    const response = await fetch("./queue.json?_=" + Date.now(), { cache: "no-store" });
+    const response = await fetch(SNAPSHOT_URL + "?_=" + Date.now(), { cache: "no-store" });
+    if (!response.ok) {
+      throw new Error("HTTP " + response.status);
+    }
     const data = await response.json();
-    const running = data.running;
-    const queued = data.queued || [];
-    const recent = (data.recent || []).slice().reverse();
-
-    document.getElementById("now").innerHTML = running
-      ? itemCard(running, true)
-      : '<div class="empty" id="now-empty">现在没有在做的歌。</div>';
-    document.getElementById("queued-count").textContent = String(queued.length);
-    document.getElementById("queued").innerHTML = queued.length
-      ? queued.map((one, index) => itemCard(one, false)
-          .replace('class="chip queued"', 'class="chip queued"')
-          .replace('<div class="title">', '<div class="title">' + (index + 1) + ". ")).join("")
-      : '<div class="empty">队伍是空的。</div>';
-    document.getElementById("recent").innerHTML = recent.length
-      ? recent.map((one) => itemCard(one, false)).join("")
-      : '<div class="empty">还没有记录。</div>';
-    document.getElementById("stamp").textContent = "最后更新：" + when(data.updated_at);
+    el("alert").classList.add("hidden");
+    renderPlayer(data.playback || {});
+    renderPipeline(data);
+    el("stamp").textContent = "最后更新：" + (at(data.updated_at) || "—");
   } catch (error) {
-    document.getElementById("stamp").textContent = "读不到队列快照（" + error + "）";
+    el("alert").classList.remove("hidden");
+    el("alert").textContent = "读不到队列快照（" + error.message + "），页面会自动重试。";
+    el("lamp").classList.remove("on");
+    el("lamp-text").textContent = "离线";
   }
 }
 
-refresh();
-setInterval(refresh, 1000);
+// 切歌：调宿主的插件动作路由。
+// iframe 里拿不到自定义请求头，所以走两条路：先带 cookie，再退到 URL 里的 token。
+const SKIP_PATH = "/api/plugins/community.nanami.cover/chat-ui/cover_skip/run";
+
+// 宿主的"写"接口要 token（读接口对本机放行）。iframe 发不出自定义头，
+// 所以插件会把 token 写进同目录的 runtime.json，这里读出来带上。
+const runtime = { token: "", skipRoute: SKIP_PATH };
+
+async function loadRuntime(force) {
+  if (!force && runtime.token) {
+    return;
+  }
+  try {
+    const response = await fetch("./runtime.json?_=" + Date.now(), { cache: "no-store" });
+    if (response.ok) {
+      const data = await response.json();
+      runtime.token = String(data.token || "");
+      runtime.skipRoute = String(data.skipRoute || SKIP_PATH);
+    }
+  } catch (error) {
+    // 读不到就退回"靠 cookie"，页面照样能用，只是切歌可能失败
+  }
+}
+
+function tokenFromUrl() {
+  const params = new URLSearchParams(window.location.search);
+  return params.get("token") || params.get("bridge_token") || "";
+}
+
+async function postSkip(withToken) {
+  const token = tokenFromUrl() || runtime.token;
+  const base = runtime.skipRoute || SKIP_PATH;
+  const url = withToken && token
+    ? base + "?token=" + encodeURIComponent(token)
+    : base;
+  const response = await fetch(url, {
+    method: "POST",
+    credentials: "same-origin",
+    cache: "no-store",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+  });
+  return response;
+}
+
+async function skipSong() {
+  const button = el("skip");
+  const label = button.textContent;
+  button.disabled = true;
+  button.textContent = "切歌中…";
+  el("alert").classList.add("hidden");
+  let problem = "";
+  try {
+    let response = await postSkip(false);
+    if (!response.ok) {
+      response = await postSkip(true);          // 退到 URL token 再试一次
+    }
+    if (!response.ok && (response.status === 401 || response.status === 403)) {
+      await loadRuntime(true);                  // token 可能是旧的：重读一次 runtime.json
+      response = await postSkip(true);
+    }
+    if (!response.ok) {
+      const why = response.status === 401 || response.status === 403
+        ? "鉴权没过（HTTP " + response.status + "）"
+        : "HTTP " + response.status;
+      throw new Error(why);
+    }
+    await refresh();
+    return;
+  } catch (error) {
+    problem = error && error.message ? error.message : String(error);
+  } finally {
+    button.textContent = label;
+    button.disabled = false;
+  }
+  el("alert").classList.remove("hidden");
+  el("alert").textContent = "切歌没成功（" + problem + "）。也可以直接对我说一句「切歌」。";
+}
+
+el("skip").addEventListener("click", skipSong);
+
+loadRuntime().then(refresh);
+setInterval(refresh, POLL_MS);
 </script>
 </body>
 </html>

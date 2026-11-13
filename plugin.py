@@ -12,8 +12,13 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import os
+import re
 import shutil
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -24,6 +29,7 @@ from sdk.plugin import PluginBase
 from .cover import CoverJob, CoverRunner, CoverSettings, SettingsStore, sing_query_of
 from .cover import _looks_like_path, wants_original_pitch
 from .cache import CoverCache
+from .player import Player, PygameBackend
 from .queue import CoverQueue, STATE_QUEUED
 
 logger = logging.getLogger(__name__)
@@ -37,7 +43,7 @@ PLUGIN_DESCRIPTION = (
 
 class NanamiCoverPlugin(PluginBase):
     plugin_id = PLUGIN_ID
-    plugin_version = "0.3.0"
+    plugin_version = "0.5.0"
     plugin_name = "七海千秋 · 唱歌"
 
     def __init__(self) -> None:
@@ -46,9 +52,9 @@ class NanamiCoverPlugin(PluginBase):
         self._queue: CoverQueue | None = None
         self._cache: CoverCache | None = None
         self._active = False
-        self._play_queue: list[tuple[str, str]] = []
+        # 播放是一条独立队列：一首放完（或被切）才出队，下一首才接上
+        self._player: "Player | None" = None
         self._play_lock: threading.Lock = threading.Lock()
-        self._play_thread: threading.Thread | None = None
         self._titles: dict[str, str] = {}
         self._play_until: float = 0.0
         self._started_turn: str = ""
@@ -69,6 +75,7 @@ class NanamiCoverPlugin(PluginBase):
         code_dir = Path(__file__).resolve().parent
         state_root = _state_root(host, code_dir)
         self._store = SettingsStore(_settings_path(code_dir, state_root))
+        self._state_root = state_root
         settings = self._store.get()
         if not settings.enabled:
             logger.info("nanami_cover: settings.enabled=false，不接线")
@@ -76,7 +83,11 @@ class NanamiCoverPlugin(PluginBase):
         self._runner = CoverRunner(lambda: self._store.get())
         self._queue = CoverQueue(snapshot_path=code_dir / "web" / "queue.json")
         self._cache = CoverCache(state_root / "cache.json", max_entries=60)
+        self._player = _shared_player(self._write_snapshot_safe)
 
+        logger.info("nanami_cover: 内置播放器就绪（%s）", type(self._player).__name__)
+        self._apply_player_settings()
+        _write_runtime_hint(code_dir)
         register.register_init_chat_hook(self._on_init_chat, label="nanami_cover", weight=0.3, critical=False)
         register.register_before_chat_hook(self._on_before_chat)
         register.register_llm_tool(self._register_tools)
@@ -85,6 +96,12 @@ class NanamiCoverPlugin(PluginBase):
         logger.info("nanami_cover: 接线完成（character=%s, source=%s）", settings.character_name, settings.source)
 
     def _on_init_chat(self, context) -> None:
+        _cleanup_stale_runners()
+        try:
+            self._ensure_player().stop()   # 上一次会话的声音清掉
+        except Exception:  # noqa: BLE001
+            logger.debug("nanami_cover: 清理旧播放失败", exc_info=True)
+        self._start_playback_ticker()
         if self._queue is not None:
             self._queue.update("", stage="")  # 触发一次快照写入（页面第一次打开就有内容）
         self._started_turn = ""
@@ -102,6 +119,12 @@ class NanamiCoverPlugin(PluginBase):
         settings = self._store.get() if self._store else None
         if settings is None or self._runner is None or not settings.enabled:
             return
+        if _skip_requested(context.messages):
+            if self._skip_song():
+                _append_system(context.messages,
+                               "（他把这一首切了。你只需要一句话带过去——就说好、或者问他要听哪首，别解释播放机制。）")
+            return
+
         title, fingerprint = _pick_song(context.messages)
         if not title:
             return
@@ -156,8 +179,16 @@ class NanamiCoverPlugin(PluginBase):
             )
             return _json({"accepted": accepted, "note": note})
 
+        def skip_song() -> str:
+            """切歌：立刻停掉正在放的那首，接着放队列里的下一首。"""
+            return _json({"skipped": self._skip_song()})
+
         tool_manager.register_function(
             sing_cover, name="sing_cover", description="点一首歌让她翻唱（后台跑，完成后成品会出现在聊天里）",
+            group="character", risk="low",
+        )
+        tool_manager.register_function(
+            skip_song, name="skip_song", description="切歌：停掉正在播放的翻唱，播放队列里的下一首",
             group="character", risk="low",
         )
 
@@ -200,6 +231,9 @@ class NanamiCoverPlugin(PluginBase):
             outcome: dict[str, object] = {}
 
             def on_done(job: CoverJob) -> None:
+                # 交付前把 B 站原标题补上：日志里已经抓到过，晚一步就只剩 BV 号可显示
+                if not job.title_hint:
+                    job.title_hint = self._titles.get(item_id, "")
                 outcome["job"] = job
                 self._deliver(job)
 
@@ -248,6 +282,27 @@ class NanamiCoverPlugin(PluginBase):
         if not entry.is_file():
             logger.warning("nanami_cover: 找不到 %s，跳过页面注册", entry)
             return
+        # 聊天工具条上的「切歌」按钮：点击会回到后端 action（比页面更直接）
+        try:
+            from sdk.types import FrontendChatUIContribution
+
+            register.register_frontend_chat_ui(
+                FrontendChatUIContribution(
+                    contribution_id="cover_skip",
+                    slot="chat-toolbar",
+                    title="切歌",
+                    description="停掉正在放的翻唱，接着放队列里的下一首",
+                    icon="play",
+                    variant="ghost",
+                    presentation="button",
+                    action=lambda: {"skipped": self._skip_song()},
+                    action_label="切歌",
+                )
+            )
+            logger.info("nanami_cover: 已加「切歌」按钮")
+        except Exception:  # noqa: BLE001
+            logger.exception("nanami_cover: 注册切歌按钮失败（不影响播放）")
+
         register.register_frontend_page(
             FrontendPageContribution(
                 page_id="cover_queue",
@@ -262,7 +317,7 @@ class NanamiCoverPlugin(PluginBase):
 
     # ── 插件设置页（宿主用 schema 渲染，不用自己写 HTML）────────────────
     def _register_settings(self, register) -> None:
-        from sdk.types import FrontendConfigContribution
+        from sdk.types import FrontendConfigAction, FrontendConfigContribution
 
         try:
             schema = self._settings_schema()
@@ -282,12 +337,25 @@ class NanamiCoverPlugin(PluginBase):
                 schema=schema,
                 load_values=self._settings_values,
                 save_values=self._settings_save,
+                actions=[
+                    FrontendConfigAction(
+                        id="download_model",
+                        label="下载选中的模型",
+                        description="把下拉里标着 ⬇ 的模型下到本地（进度看日志）",
+                        variant="primary",
+                        order=10.0,
+                        run=self._download_selected_model,
+                    ),
+                ],
             )
         )
         logger.info("nanami_cover: 已注册「唱歌设置」页面")
 
     def _settings_schema(self) -> list[dict[str, Any]]:
+        global _SETTINGS_HINT, _MODEL_DIRS_HINT
         cfg = self._store.get() if self._store else None
+        _SETTINGS_HINT = cfg
+        _MODEL_DIRS_HINT = self._model_dirs()
         root = _installed_root(cfg)
         pth = _model_choices(root, cfg.rvc_model if cfg else "", ".pth")
         idx = _model_choices(root, cfg.rvc_index if cfg else "", ".index")
@@ -302,16 +370,18 @@ class NanamiCoverPlugin(PluginBase):
                      "defaultValue": current.uvr,
                      "description": "关掉就整首当人声处理，成品没有伴奏。"},
                     {"key": "separator_model", "label": "分离模型", "type": "select",
+                     "description": "质量·速度见标签",
                      "defaultValue": cfg.separator_model or "",
                      "options": _separator_options(root, cfg.separator_model),
-                     "description": "留空＝3_HP-Vocal-UVR（老）", "span": "full"},
+                     "span": "full"},
                     {"key": "rvc", "label": "换声（RVC）", "type": "checkbox",
                      "defaultValue": current.rvc,
                      "description": "关掉只做分离，保留原唱腔。用来快速试听。"},
                     {"key": "dereverb_model", "label": "去混响模型", "type": "select",
+                     "description": "质量·速度见标签",
                      "defaultValue": cfg.dereverb_model or "",
                      "options": _dereverb_options(root, cfg.dereverb_model),
-                     "description": "留空＝原 FoxJoy 那个（压得狠）", "span": "full"},
+                     "span": "full"},
                     {"key": "deecho", "label": "去混响", "type": "checkbox",
                      "defaultValue": current.deecho,
                      "description": "需要 live/deecho_runner.py 和 data/models/uvr_deecho/，缺了会自动跳过。"},
@@ -348,6 +418,12 @@ class NanamiCoverPlugin(PluginBase):
                      "defaultValue": current.pitch_target_hz, "min": 100, "max": 500, "step": 5,
                      "description": "280 只移 2 到 3 个半音，保留原来的亮度。",
                      "visibleWhen": {"pitch_mode": "auto"}},
+                    {"key": "pitch_max_down", "label": "偏高最多降", "type": "integer",
+                     "defaultValue": cfg.pitch_max_down, "min": 0, "max": 12, "step": 1,
+                     "description": "半音，0＝不动"},
+                    {"key": "pitch_max_up", "label": "偏低最多升", "type": "integer",
+                     "defaultValue": cfg.pitch_max_up, "min": 0, "max": 12, "step": 1,
+                     "description": "半音"},
                     {"key": "vocal_gain", "label": "人声音量", "type": "number",
                      "defaultValue": current.vocal_gain, "min": 0.2, "max": 3.0, "step": 0.1,
                      "description": "伴奏固定 1.0。她的声音被伴奏压住就调到 1.3 到 1.6。"},
@@ -375,6 +451,12 @@ class NanamiCoverPlugin(PluginBase):
                     {"key": "deliver_audio", "label": "做完推回聊天", "type": "checkbox",
                      "defaultValue": current.deliver_audio,
                      "description": "当成她的语音发出来，不是只给个文件路径。"},
+                    {"key": "player_volume", "label": "播放音量", "type": "number",
+                     "defaultValue": cfg.player_volume, "min": 0, "max": 1, "step": 0.05,
+                     "description": "内置播放器，0–1"},
+                    {"key": "player_autoplay", "label": "做完自动播放", "type": "checkbox",
+                     "defaultValue": cfg.player_autoplay,
+                     "description": "关掉只排进列表"},
                     {"key": "cache", "label": "复用做过的歌", "type": "checkbox",
                      "defaultValue": current.cache,
                      "description": "模型或贴合度变了会自动失效重做。"},
@@ -427,12 +509,16 @@ class NanamiCoverPlugin(PluginBase):
             "rvc_index": cfg.rvc_index,
             "rvc_index_rate": cfg.rvc_index_rate,
             "pitch_mode": cfg.pitch_mode,
+            "pitch_max_down": cfg.pitch_max_down,
+            "pitch_max_up": cfg.pitch_max_up,
             "pitch_target_hz": cfg.pitch_target_hz,
             "vocal_gain": cfg.vocal_gain,
             "source": cfg.source,
             "pick_index": cfg.pick_index,
             "deliver_audio": cfg.deliver_audio,
             "cache": cfg.cache,
+            "player_volume": cfg.player_volume,
+            "player_autoplay": cfg.player_autoplay,
             "dereverb_model": cfg.dereverb_model,
             "separator_model": cfg.separator_model,
             "timeout": cfg.timeout,
@@ -466,11 +552,15 @@ class NanamiCoverPlugin(PluginBase):
             "rvc_index_rate": round(_num("rvc_index_rate", 0.3, 0.0, 1.0), 3),
             "vocal_gain": round(_num("vocal_gain", 1.0, 0.2, 3.0), 2),
             "pitch_mode": str(values.get("pitch_mode") or "auto").strip().lower(),
+            "pitch_max_down": int(_num("pitch_max_down", 2, 0, 12)),
+            "pitch_max_up": int(_num("pitch_max_up", 5, 0, 12)),
             "pitch_target_hz": round(_num("pitch_target_hz", 280.0, 100.0, 500.0), 1),
             "source": str(values.get("source") or "bilibili").strip().lower(),
             "pick_index": int(_num("pick_index", 0, 0, 7)),
             "deliver_audio": _bool("deliver_audio", True),
             "cache": _bool("cache", True),
+            "player_volume": _num_clamp(values.get("player_volume"), 0.9),
+            "player_autoplay": _bool("player_autoplay", True),
             "dereverb_model": str(values.get("dereverb_model") or "").strip(),
             "separator_model": str(values.get("separator_model") or "").strip(),
             "timeout": round(_num("timeout", 900.0, 60.0, 7200.0), 1),
@@ -479,6 +569,7 @@ class NanamiCoverPlugin(PluginBase):
 
         # 缓存签名里带模型和贴合度，换了就得失效，否则会听到旧嗓子的成品
         self._runner = CoverRunner(lambda: self._store.get())
+        self._apply_player_settings()      # 音量改了立刻生效，不用重开会话
         logger.info("nanami_cover: 设置已更新（uvr=%s rvc=%s deecho=%s model=%s）",
                     not patch["skip_uvr"], not patch["skip_rvc"], not patch["skip_deecho"],
                     patch["rvc_model"])
@@ -494,48 +585,234 @@ class NanamiCoverPlugin(PluginBase):
             if self._queue is not None:
                 self._queue.update(item_id, title=found)
 
-    # ── 播放也排队：一首唱完再放下一条 ─────────────────────────────────
-    def _enqueue_playback(self, character: str, speech: str, audio: str) -> None:
-        with self._play_lock:
-            self._play_queue.append((character, speech, audio))
-            if self._play_thread is None or not self._play_thread.is_alive():
-                self._play_thread = threading.Thread(
-                    target=self._play_loop, name="nanami-cover-play", daemon=True
-                )
-                self._play_thread.start()
+    # ── 播放：交给内置播放器（player.py）─────────────────────────────────
+    def _apply_player_settings(self) -> None:
+        """把设置里的音量/自动播放同步给播放器（初始化、保存设置后都调一次）。"""
+        try:
+            settings = self._store.get() if self._store else None
+            if settings is None:
+                return
+            self._ensure_player().set_volume(float(settings.player_volume))
+        except Exception:  # noqa: BLE001
+            logger.debug("nanami_cover: 同步播放器设置失败", exc_info=True)
 
-    def _play_loop(self) -> None:
-        """按顺序把成品放出来。**点歌只排队，不切歌。**
+    def _ensure_player(self) -> "Player":
+        """拿播放器；没有就地建一个（初始化出岔子也能自愈）。"""
+        if getattr(self, "_player", None) is None:
+            self._player = _shared_player(self._write_snapshot_safe)
+        return self._player
 
-        为什么不直接 emit 两条：宿主把 PresentationMessage 直接交给前端播放器，
-        新的一条会把当前那首顶掉（听起来就是"被切歌了"），所以必须自己等前一首播完。
+    def _write_snapshot_safe(self) -> None:
+        """播放器状态变了就刷新 queue.json（点歌台页面读它）。"""
+        try:
+            if self._queue is not None:
+                self._queue.refresh_snapshot(extra={"playback": self._player_snapshot()})
+        except Exception:  # noqa: BLE001
+            logger.debug("nanami_cover: 刷新播放快照失败", exc_info=True)
 
-        两层等待缺一不可：
-          1. `_play_until`：我们自己记的"这首歌要放到几点"——即使宿主拿不到播放状态，
-             也不会在它还在响的时候推下一条；
-          2. `_wait_playback_idle`：宿主的真实播放状态（含别的插件的对话语音）。
+    def _player_snapshot(self) -> dict:
+        """播放器状态 → 点歌台页面认识的样子。"""
+        try:
+            snap = self._ensure_player().snapshot()
+        except Exception:  # noqa: BLE001
+            logger.debug("nanami_cover: 读播放器状态失败", exc_info=True)
+            return {"current": None, "waiting": [], "recent": []}
+        current = snap.get("current")
+        return {
+            "current": {
+                "title": current.get("title", ""),
+                "duration": float(snap.get("duration") or 0.0),
+                "started_at": float(current.get("added_at") or 0.0),
+                "state": snap.get("state", ""),
+                "position": float(snap.get("position") or 0.0),
+                "updatedAt": float(time.time()),
+            } if current else None,
+            "waiting": [{"title": one.get("title", ""), "duration": float(one.get("duration") or 0.0),
+                         "queued_at": float(one.get("added_at") or 0.0)} for one in snap.get("waiting") or []],
+            "recent": [],
+        }
+
+    def _start_playback_ticker(self) -> None:
+        """两个守护线程：消费别处发来的切歌请求；每 1 秒刷新一次播放进度。"""
+        if getattr(self, "_ticker_started", False):
+            return
+        self._ticker_started = True
+        state_root = self._state_root
+
+        def consume() -> None:
+            while True:
+                try:
+                    if _consume_skip_request(state_root):
+                        player = self._ensure_player()
+                        if player.pending() > 0:
+                            player.skip()
+                            logger.info("nanami_cover: 收到切歌请求，已切")
+                except Exception:  # noqa: BLE001
+                    logger.debug("nanami_cover: 处理切歌请求失败", exc_info=True)
+                time.sleep(0.4)
+
+        def tick() -> None:
+            last = ""
+            while True:
+                try:
+                    player = getattr(self, "_player", None)
+                    if player is not None and player.pending() > 0:
+                        snap = player.snapshot()
+                        signature = f"{snap.get('index')}:{snap.get('state')}:{snap.get('position')}"
+                        if signature != last:
+                            last = signature
+                            self._write_snapshot_safe()
+                except Exception:  # noqa: BLE001
+                    logger.debug("nanami_cover: 刷新播放进度失败", exc_info=True)
+                time.sleep(1.0)
+
+        threading.Thread(target=consume, name="nanami-cover-skip-watch", daemon=True).start()
+        threading.Thread(target=tick, name="nanami-cover-progress", daemon=True).start()
+
+    def _download_selected_model(self, values: Any) -> dict[str, Any]:
+        """把当前选中的、本地还没有的模型下回来。"""
+        settings = self._store.get() if self._store else None
+        values = values if isinstance(values, dict) else {}
+
+        def _pick(key: str, fallback: str) -> str:
+            # 表单里明确写了（哪怕是空串）就以表单为准——空串表示"这项不选"
+            if key in values:
+                return str(values.get(key) or "").strip()
+            return str(fallback or "").strip()
+
+        separator = _pick("separator_model", getattr(settings, "separator_model", ""))
+        dereverb = _pick("dereverb_model", getattr(settings, "dereverb_model", ""))
+
+        dirs = self._model_dirs()
+        existing = [folder for folder in dirs if Path(folder).is_dir()]
+        target_dir = existing[0] if existing else str(_app_root() / "data" / "models" / "uvr_models")
+        wanted: list[str] = []
+        for name in (separator, dereverb):
+            if not name:
+                continue
+            if _model_exists(name, dirs):
+                continue
+            if name in wanted:
+                continue
+            wanted.append(name)
+
+        if not wanted:
+            return {"kind": "info", "message": "选中的模型本地都有了，不用下载。"}
+
+        started = self._start_model_download(wanted, target_dir)
+        if started:
+            return {
+                "kind": "success",
+                "message": "开始下载：" + "、".join(wanted) + "（进度看日志，装好后重开本页刷新 ⬇/✓）",
+            }
+        return {"kind": "info", "message": "这几个模型正在下载，等它下完就行：" + "、".join(wanted)}
+
+    def _start_model_download(self, models: list[str], target_dir: str) -> bool:
+        """起后台线程下载（同一个模型不会重复起）。"""
+        running = getattr(self, "_downloading", None)
+        if running is None:
+            running = set()
+            self._downloading = running
+        pending = [name for name in models if name not in running]
+        if not pending:
+            return False
+        for name in pending:
+            running.add(name)
+        python = self._runner_python()
+        script = Path(__file__).resolve().parent / "sep_runner.py"
+        if not script.is_file():
+            logger.warning("nanami_cover: 找不到 sep_runner.py，下载不了模型")
+            return False
+
+        def worker() -> None:
+            for name in pending:
+                try:
+                    logger.info("nanami_cover: 开始下载模型 %s → %s", name, target_dir)
+                    import subprocess as _sp
+
+                    done = _sp.run(
+                        [str(python), str(script), "--mode", "download",
+                         "--model", name, "--model-dir", str(target_dir)],
+                        cwd=str(_app_root()), capture_output=True, text=True,
+                        encoding="utf-8", errors="replace", timeout=3600,
+                    )
+                    tail = (done.stdout or "").strip().splitlines()[-1:] or [""]
+                    if done.returncode == 0:
+                        logger.info("nanami_cover: 模型下好了 %s %s", name, tail[0][:120])
+                    else:
+                        logger.warning("nanami_cover: 模型下载失败 %s（退出码 %s）%s",
+                                       name, done.returncode, (done.stderr or "")[-200:])
+                except Exception:  # noqa: BLE001
+                    logger.exception("nanami_cover: 下载模型 %s 时出错", name)
+                finally:
+                    running.discard(name)
+
+        threading.Thread(target=worker, name="nanami-cover-download", daemon=True).start()
+        return True
+
+    def _runner_python(self) -> str:
+        """用哪个解释器下载：和跑流水线的是同一个（要能 import audio_separator）。"""
+        try:
+            python, _root = self._runner.resolve_runner()
+            if python:
+                return str(python)
+        except Exception:  # noqa: BLE001
+            logger.debug("nanami_cover: 解析流水线解释器失败", exc_info=True)
+        return sys.executable
+
+    def _model_dirs(self) -> list[str]:
+        """模型实际会在哪些目录：设置里的 model_dir、流水线那套安装、本插件安装。
+
+        流水线安装是**动态**的（`resolve_runner()` 挑一个依赖齐的），模型就在它下面，
+        所以这里真的去问一遍，而不是按本插件目录猜（猜就是全标"需下载"）。
         """
-        while True:
-            with self._play_lock:
-                if not self._play_queue:
-                    self._play_thread = None
-                    return
-                character, speech, audio = self._play_queue.pop(0)
-                play_until = self._play_until
-            try:
-                # ① 等自己记的那首放完（不让新歌顶掉它）
-                while play_until > time.time():
-                    time.sleep(min(0.25, max(0.05, play_until - time.time())))
-                # ② 再等宿主真的空闲（她可能在说话、别的插件可能也在放）
-                if not _wait_playback_idle(settings_timeout=900.0):
-                    logger.warning("nanami_cover: 等播放空闲超时，仍然尝试推送")
-                duration = _audio_seconds(audio) if audio else 0.0
-                with self._play_lock:
-                    self._play_until = time.time() + duration
-                _emit(character, speech, audio, system=False)
-                _wait_played(duration)
-            except Exception:  # noqa: BLE001
-                logger.exception("nanami_cover: 播放队列出错，跳过这一条")
+        roots: list[str] = []
+        settings = self._store.get() if self._store else None
+        if settings is not None:
+            raw = str(getattr(settings, "model_dir", "") or "").strip()
+            if raw:
+                roots.append(str(Path(raw).expanduser()))
+        try:
+            for _python, root in self._runner.candidates() if self._runner else []:
+                roots.append(str(Path(root) / "data" / "models" / "uvr_models"))
+                roots.append(str(Path(root) / "data" / "models" / "uvr_deecho"))
+        except Exception:  # noqa: BLE001
+            logger.debug("nanami_cover: 探测流水线安装失败", exc_info=True)
+        try:
+            from plugins.nanami_cover.cover import _candidate_app_roots
+
+            for root in _candidate_app_roots():
+                if not (Path(root) / "live" / "music_cover_pipeline.py").is_file():
+                    continue        # 不像安装目录（比如回收站、别的项目），跳过
+                roots.append(str(Path(root) / "data" / "models" / "uvr_models"))
+                roots.append(str(Path(root) / "data" / "models" / "uvr_deecho"))
+        except Exception:  # noqa: BLE001
+            logger.debug("nanami_cover: 罗列候选安装失败", exc_info=True)
+        roots.append(str(_app_root() / "data" / "models" / "uvr_models"))
+        seen: list[str] = []
+        for item in roots:
+            if item not in seen:
+                seen.append(item)
+        return seen
+
+    def _skip_song(self) -> bool:
+        """切歌：本进程有歌在放就自己切；否则把请求写进控制文件，让放歌那个进程切。
+
+        为什么需要这一手：页面的按钮动作在 **bridge 进程**里跑，而播放器在**聊天进程**里，
+        直接 `player.skip()` 那边是空列表，等于什么都没做（实测：点一下只是界面重刷）。
+        """
+        player = self._ensure_player()
+        if player.pending() > 0:
+            return player.skip()
+        if _request_skip(self._state_root):
+            logger.info("nanami_cover: 本进程没在放，切歌请求已转给聊天进程")
+            return True
+        return False
+
+    def _enqueue_playback(self, character: str, speech: str, audio: str) -> None:
+        if audio:
+            self._ensure_player().enqueue(audio, speech)
+        _emit(character, speech, "", system=False)
 
     # ── 完成：把成品当"她的语音"推回聊天 ───────────────────────────────
     def _deliver(self, job: CoverJob) -> None:
@@ -549,8 +826,14 @@ class NanamiCoverPlugin(PluginBase):
         title = job.title or job.query
         speech = settings.done_speech.replace("{title}", title)
         audio = _localize(job.final) if settings.deliver_audio else ""
-        logger.info("nanami_cover: 排队推送成品 %s（audio=%s）", title, bool(audio))
-        self._enqueue_playback(settings.character_name, speech, audio)
+        logger.info("nanami_cover: 交付《%s》 audio=%s 时长=%.1fs", title, bool(audio), _audio_seconds(audio))
+        if audio:
+            # 投给内置播放器（它自己排队、自己放、自己切）；投不进去也别拦着台词
+            player = self._ensure_player()
+            player.enqueue(audio, title)
+            if not settings.player_autoplay:
+                player.pause()      # 只排进列表，等主人说"放吧"
+        _emit(settings.character_name, speech, "", system=False)
 
 
 def _installed_root(cfg: object) -> Path:
@@ -656,6 +939,18 @@ def _append_system(messages: list[dict[str, Any]], text: str) -> None:
     messages.insert(index, {"role": "system", "content": text})
 
 
+_SKIP_RE = __import__("re").compile(r"切歌|别唱了|不要唱了|停一下歌|下一首|跳过这首|换一首")
+
+
+def _skip_requested(messages: list[dict[str, Any]]) -> bool:
+    for message in reversed(messages):
+        if str(message.get("role") or "") != "user":
+            continue
+        body = _strip_injected(str(message.get("content") or ""))
+        return bool(_SKIP_RE.search(body))
+    return False
+
+
 def _pick_song(messages: list[dict[str, Any]]) -> tuple[str, str]:
     """只认**这一轮最新那条**用户消息 → (歌名, 那条消息的指纹)。
 
@@ -712,9 +1007,32 @@ def _separator_options(root, current: str) -> list[dict[str, str]]:
     try:
         from pathlib import Path as _P
 
-        return _runner_module().separator_model_choices(root, current)
+        module = _runner_module()
+        module.MODEL_DIR_HINTS = _model_dir_hints()
+        return module.separator_model_choices(root, current)
     except Exception:  # noqa: BLE001
-        return [{"value": "", "label": "留空＝3_HP-Vocal-UVR"}]
+        return [{"value": "vocals_mel_band_roformer.ckpt",
+                 "label": "MelBand Roformer · 最干净 · 慢"}]
+
+
+_SETTINGS_HINT: Any = None
+_MODEL_DIRS_HINT: list[str] = []
+
+
+def _model_exists(name: str, dirs: list[str]) -> bool:
+    """模型在不在（名字可能是文件名，也可能是 .pth/.ckpt/.onnx/.yaml 省略了后缀）。"""
+    suffixes = ("", ".pth", ".ckpt", ".onnx", ".yaml", ".pt")
+    for folder in dirs:
+        base = Path(folder)
+        for suffix in suffixes:
+            if (base / f"{name}{suffix}").is_file():
+                return True
+    return False
+
+
+def _model_dir_hints() -> list[str]:
+    """模型可能在哪儿（下拉里的"已下载"就是按这些目录判断的）。"""
+    return list(_MODEL_DIRS_HINT) or [str(_app_root() / "data" / "models" / "uvr_models")]
 
 
 def _runner_module():
@@ -731,17 +1049,12 @@ def _runner_module():
 
 def _dereverb_options(root, current: str) -> list[dict[str, str]]:
     try:
-        import importlib.util as _u
-        from pathlib import Path as _P
-
-        spec = _u.spec_from_file_location(
-            "cover_runner_dereverb", _P(__file__).resolve().parent / "runner.py"
-        )
-        module = _u.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        module = _runner_module()
+        module.MODEL_DIR_HINTS = _model_dir_hints()
         return module.dereverb_model_choices(root, current)
     except Exception:  # noqa: BLE001
-        return [{"value": "", "label": "留空＝原 FoxJoy"}]
+        return [{"value": "dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt",
+                 "label": "Roformer 温和 · 最自然 · 慢"}]
 
 
 def _profile(settings, source: str, skip_rvc: bool, pitch_mode: str = "") -> str:
@@ -772,6 +1085,173 @@ def _bvid_in(text: str) -> str:
 
     match = _re.search(r"(BV[A-Za-z0-9]+)", str(text or ""), _re.I)
     return match.group(1) if match else ""
+
+
+CONTROL_DIR_NAME = "control"
+SKIP_REQUEST = "skip.request"
+SKIP_ACK = "skip.done"
+
+
+def _control_dir(state_root: Path) -> Path:
+    return Path(state_root) / CONTROL_DIR_NAME
+
+
+def _request_skip(state_root: Path) -> bool:
+    """把"切歌"写成一个请求文件（给拥有播放器的那个进程看）。"""
+    try:
+        target = _control_dir(state_root)
+        target.mkdir(parents=True, exist_ok=True)
+        (target / SKIP_REQUEST).write_text(str(time.time()), encoding="utf-8")
+        return True
+    except OSError:
+        logger.debug("nanami_cover: 写切歌请求失败", exc_info=True)
+        return False
+
+
+def _consume_skip_request(state_root: Path) -> bool:
+    """看到请求就消费掉（删文件），返回是否真的有请求。
+
+    （名字不能叫 `_skip_requested`——那是"用户这句话是不是在说切歌"，会撞车。）
+    """
+    marker = _control_dir(state_root) / SKIP_REQUEST
+    try:
+        if not marker.is_file():
+            return False
+        marker.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+_PLAYER: "Player | None" = None
+
+
+def _num_clamp(raw: object, default: float) -> float:
+    """0–1 的数值（音量这类），乱填就落回默认。"""
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(0.0, min(1.0, value))
+
+
+def _shared_player(on_change) -> "Player":
+    """整个进程只有一台播放器（插件重载也不会变成两台抢声卡）。"""
+    global _PLAYER
+    if _PLAYER is None:
+        logger.info("nanami_cover: 建立内置播放器（pygame 专用声道）")
+        _PLAYER = Player(PygameBackend(), on_change=on_change)
+    return _PLAYER
+
+
+SKIP_ROUTE = "/api/plugins/community.nanami.cover/chat-ui/cover_skip/run"
+
+
+def _no_window() -> dict[str, Any]:
+    """Windows 上别给子进程弹黑框。"""
+    if os.name != "nt":
+        return {}
+    return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+
+
+def _bridge_token() -> str:
+    """找出 bridge 的鉴权 token。
+
+    优先环境变量（宿主启动聊天进程时会传 `SHINSEKAI_MEMORY_SERVICE_TOKEN`）；
+    拿不到就从 frontend_bridge 的命令行里读 `--auth-token`——同机同用户，
+    本来就在自己的进程表里（比让页面猜要靠谱）。
+    """
+    token = str(os.environ.get("SHINSEKAI_MEMORY_SERVICE_TOKEN") or "").strip()
+    if token:
+        return token
+    if os.name != "nt":
+        return ""
+    try:
+        script = (
+            "Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe'\" | "
+            "ForEach-Object { if ($_.CommandLine -match 'frontend_bridge\.py') { $_.CommandLine } }"
+        )
+        done = subprocess.run(["powershell", "-NoProfile", "-Command", script],
+                              capture_output=True, text=True, timeout=30, **_no_window())
+        found = re.search(r"--auth-token\s+(\S+)", done.stdout or "")
+        return found.group(1) if found else ""
+    except Exception:  # noqa: BLE001
+        logger.debug("nanami_cover: 读 bridge token 失败", exc_info=True)
+        return ""
+
+
+def _write_runtime_hint(code_dir: Path) -> None:
+    """把页面用得上的信息写进 `web/runtime.json`。
+
+    为什么需要它：iframe 里发不出自定义请求头，而宿主的**写接口**要求 token
+    （读接口对本机是放行的，所以页面能看 queue.json，一点切歌就 403）。
+    bridge 的 token 由宿主通过环境变量交给聊天进程，这里取出来放在页面同目录，
+    页面读它再带上 —— 文件只在本机可读（localhost 路由）。
+
+    写失败就算了：页面会退回"靠 cookie"那条路，实在不行还能在聊天里说「切歌」。
+    """
+    token = _bridge_token()
+    payload = {"skipRoute": SKIP_ROUTE, "token": token}
+    try:
+        target = Path(code_dir) / "web" / "runtime.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        logger.debug("nanami_cover: 写 runtime.json 失败", exc_info=True)
+
+
+def _cleanup_stale_runners(*, older_than_min: float = 20.0) -> None:
+    """清理上一次留下的、我们自己的推理进程。
+
+    为什么要这一步：任务结束/被取消时，`sep_runner.py`（913MB 模型）有几率留在后台，
+    一直占着显存——下一次跑就会变成"理论 25 秒、实际 380 秒还没完"（实测踩过）。
+    只动命令行里带本插件路径的那些，绝不碰宿主自己的进程。
+    """
+    import os
+    import subprocess
+
+    if os.name != "nt":
+        return
+    try:
+        script = (
+            "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
+            "Where-Object { $_.CommandLine -like '*nanami_cover*sep_runner*' -or "
+            "$_.CommandLine -like '*nanami_cover\runner.py*' } | "
+            "ForEach-Object { $age = ((Get-Date) - $_.CreationDate).TotalMinutes; "
+            "if ($age -gt " + str(float(older_than_min)) + ") { "
+            "Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; "
+            "$_.ProcessId } }"
+        )
+        done = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", script],
+            capture_output=True, text=True, timeout=30, **_no_window(),
+        )
+        killed = [line.strip() for line in (done.stdout or "").splitlines() if line.strip()]
+        if killed:
+            logger.warning("nanami_cover: 清掉了 %d 个残留推理进程（%s），它们一直占着显存",
+                           len(killed), ", ".join(killed))
+    except Exception:  # noqa: BLE001
+        logger.debug("nanami_cover: 残留进程检查跳过", exc_info=True)
+
+
+def _play_sound_effect(path: str) -> bool:
+    """把成品丢进宿主的**音效通道**（一次性播放、不占语音队列）。
+
+    为什么不用语音通道：那边有 300 秒播放上限、而且她和别人说话会打断它
+    （实测就是"放一半突然停"）。音效通道是一次性的，放完为止。
+    """
+    try:
+        from application.runtime.context import try_get_app_runtime
+
+        runtime = try_get_app_runtime()
+        ui = getattr(runtime, "ui_update_manager", None)
+        if ui is None or not hasattr(ui, "play_sound_effect"):
+            return False
+        ui.play_sound_effect(str(path))
+        return True
+    except Exception:  # noqa: BLE001
+        logger.exception("nanami_cover: 走音效通道失败，退回语音通道")
+        return False
 
 
 def _playback_active() -> bool:

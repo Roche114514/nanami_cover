@@ -71,6 +71,19 @@ def _skip_flag(raw: dict[str, Any], on_key: str, off_key: str, default_skip: boo
     return default_skip
 
 
+def _clamp(raw: object, default: float) -> float:
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(0.0, min(1.0, value))
+
+
+def _play_channel(raw: object, default: str) -> str:
+    value = str(raw or default).strip().lower()
+    return value if value in ("effect", "voice") else default
+
+
 @dataclass(frozen=True)
 class CoverSettings:
     """插件设置（`settings.yaml`，热加载）。"""
@@ -108,6 +121,16 @@ class CoverSettings:
     pitch_mode: str = "auto"
     pitch_target_hz: float = 300.0
     pitch_max_shift: int = 24
+    # 偏高最多降几半音（保住高音），偏低最多升几半音（别把男声硬拽成女声）
+    pitch_max_down: int = 2
+    pitch_max_up: int = 5
+    # 成品走哪条通道放：
+    #   effect = 宿主的音效通道（一次性、放完为止、不挡她说话）← 默认
+    #   voice  = 当成她的一条语音（和台词共用通道，会被 300s 上限/她自己说话打断）
+    play_channel: str = "effect"
+    # 播放器（插件内置）：音量 0–1，做完自动播放
+    player_volume: float = 0.9
+    player_autoplay: bool = True
     # 唱过的歌直接放（不重跑流水线）
     cache: bool = True
     # 单次任务的时间上限（秒）：UVR+RVC 在 3060 上一首歌 2–5 分钟
@@ -150,18 +173,25 @@ class CoverSettings:
             rvc_index_rate=max(0.0, min(1.0, float(raw.get("rvc_index_rate", base.rvc_index_rate) or 0.0))),
             vocal_gain=max(0.2, min(3.0, float(raw.get("vocal_gain", base.vocal_gain) or 1.0))),
             skip_deecho=_skip_flag(raw, "deecho", "skip_deecho", base.skip_deecho),
-            # 注意区分"没写"和"写了空"：没写＝用出厂默认（Roformer 温和版）；
-            # 显式写 "" ＝不走 audio-separator，回到老的 FoxJoy 通道。
+            # 空 = 用出厂默认（Roformer 温和版）。想关掉去混响用 `deecho: false`，
+            # 不要靠填空——留空就掉回旧模型是之前质量变差的元凶（2026-11-13 实测）。
             dereverb_model=(base.dereverb_model if "dereverb_model" not in raw
-                            else str(raw.get("dereverb_model") or "").strip()),
+                            else (str(raw.get("dereverb_model") or "").strip()
+                                  or base.dereverb_model)),
             model_dir=str(raw.get("model_dir") or "").strip(),
             # 没写＝用出厂默认（Roformer）；显式写 "" ＝退回旧的 3_HP-Vocal-UVR
             separator_model=(base.separator_model if "separator_model" not in raw
-                             else str(raw.get("separator_model") or "").strip()),
+                             else (str(raw.get("separator_model") or "").strip()
+                                   or base.separator_model)),
             cache=bool(raw.get("cache", base.cache)),
+            player_volume=_clamp(raw.get("player_volume"), base.player_volume),
+            player_autoplay=bool(raw.get("player_autoplay", base.player_autoplay)),
+            play_channel=_play_channel(raw.get("play_channel"), base.play_channel),
             pitch_mode=str(raw.get("pitch_mode") or base.pitch_mode).strip().lower(),
             pitch_target_hz=float(raw.get("pitch_target_hz", base.pitch_target_hz) or base.pitch_target_hz),
             pitch_max_shift=max(0, min(48, int(raw.get("pitch_max_shift", base.pitch_max_shift) or 0))),
+            pitch_max_down=max(0, min(12, int(raw.get("pitch_max_down", base.pitch_max_down) or 0))),
+            pitch_max_up=max(0, min(12, int(raw.get("pitch_max_up", base.pitch_max_up) or 0))),
             timeout=max(60.0, float(raw.get("timeout", base.timeout))),
             deliver_audio=bool(raw.get("deliver_audio", base.deliver_audio)),
             done_speech=str(raw.get("done_speech") or base.done_speech),
@@ -236,10 +266,17 @@ _SETTING_KEYS: tuple[str, ...] = (
     "pitch_mode",
     "pitch_target_hz",
     "pitch_max_shift",
+    "pitch_max_down",
+    "pitch_max_up",
     "cache",
     "timeout",
     "deliver_audio",
     "done_speech",
+    "player_volume",
+    "player_autoplay",
+    "separator_model",
+    "dereverb_model",
+    "play_channel",
 )
 
 
@@ -300,6 +337,13 @@ class CoverJob:
     pitch_mode: str = "auto"
     pitch_target_hz: float = 300.0
     pitch_max_shift: int = 24
+    # 成品走哪条通道放：
+    #   effect = 宿主的音效通道（一次性、放完为止、不挡她说话）← 默认
+    #   voice  = 当成她的一条语音（和台词共用通道，会被 300s 上限/她自己说话打断）
+    play_channel: str = "effect"
+    # 播放器（插件内置）：音量 0–1，做完自动播放
+    player_volume: float = 0.9
+    player_autoplay: bool = True
     # 唱过的歌直接放（不重跑流水线）
     cache: bool = True
     started_at: float = field(default_factory=time.time)
@@ -314,6 +358,8 @@ class CoverJob:
     pitch_mode: str = "auto"
     pitch_target: float = 220.0
     pitch_max_shift: int = 24
+    pitch_max_down: int = 2
+    pitch_max_up: int = 5
 
     @property
     def title(self) -> str:
@@ -453,6 +499,8 @@ class CoverRunner:
             pitch_mode=(pitch_mode or cfg.pitch_mode),
             pitch_target=cfg.pitch_target_hz,
             pitch_max_shift=cfg.pitch_max_shift,
+            pitch_max_down=cfg.pitch_max_down,
+            pitch_max_up=cfg.pitch_max_up,
             index_rate=cfg.rvc_index_rate,
             vocal_gain=cfg.vocal_gain,
             skip_deecho=cfg.skip_deecho,
@@ -477,7 +525,8 @@ class CoverRunner:
              "separator_model": job.separator_model,
              "index_rate": job.index_rate, "work_dir": job.work_dir,
              "pitch_mode": job.pitch_mode, "pitch_target": job.pitch_target,
-             "pitch_max_shift": job.pitch_max_shift},
+             "pitch_max_shift": job.pitch_max_shift,
+             "pitch_max_down": job.pitch_max_down, "pitch_max_up": job.pitch_max_up},
             ensure_ascii=False,
         )
         logger.info("nanami_cover: 开始 %r（source=%s, skip_rvc=%s）", job.query, job.source, job.skip_rvc)
@@ -545,6 +594,8 @@ class CoverRunner:
         self._finish(job, on_done)
 
     def _finish(self, job: CoverJob, on_done: Callable[[CoverJob], None]) -> None:
+        # 无论如何先把闸门松开：早先 runner 里漏了 import threading 崩过一次，
+        # 结果 _busy 一直是 True，后面每首歌都被"上一首还在做"挡回去（实测踩过）。
         with self._lock:
             self._busy = False
         if job.final and Path(job.final).is_file():

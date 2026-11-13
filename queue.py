@@ -38,10 +38,19 @@ _STAGE_HINTS: tuple[tuple[str, str], ...] = (
     ("B站：", "取音源"),
     ("音频流已下载", "取音源"),
     ("本地文件", "取音源"),
+    # audio-separator 那两条通道（Roformer）原来的日志关键词没进这张表——
+    # 结果推理在跑，界面却一直停在「取音源」（实测就是这样"卡死"的观感）。
+    ("分离人声/伴奏（audio-separator）", "分离人声/伴奏"),
+    ("分离产物", "分离人声/伴奏"),
+    ("分离人声/伴奏", "分离人声/伴奏"),
     ("uvr_runner", "分离人声/伴奏"),
     ("人声：", "分离人声/伴奏"),
+    ("去混响（audio-separator）", "去混响"),
+    ("去混响产物", "去混响"),
     ("deecho", "去混响"),
     ("已去混响", "去混响"),
+    ("仍在推理", "推理中"),
+    ("显存预检", "推理中"),
     ("换声模型", "换声"),
     ("混音", "混音"),
 )
@@ -83,6 +92,7 @@ class CoverQueue:
         self._max_keep = max(3, int(max_keep))
         self._worker: threading.Thread | None = None
         self._running_id = ""
+        self._extra: dict[str, Any] = {}
 
     # ── 对外 ────────────────────────────────────────────────────────────
     def submit(self, *, title: str, source: str, run: Callable[[str], tuple[bool, str]]) -> QueueItem:
@@ -97,6 +107,13 @@ class CoverQueue:
         logger.info("nanami_cover: 队列+1 《%s》（第 %d 位）", item.title, position)
         self._ensure_worker()
         return item
+
+    def refresh_snapshot(self, *, extra: dict[str, Any] | None = None) -> None:
+        """外部状态（比如播放队列）变了，就地刷新快照。"""
+        with self._lock:
+            if extra is not None:
+                self._extra = dict(extra)
+            self._write_snapshot_locked()
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -228,6 +245,7 @@ class CoverQueue:
             "queued": [one.as_dict() for one in queued],
             "recent": [one.as_dict() for one in self._items if one.state != STATE_QUEUED and one is not running][-10:],
             "pending": len(queued) + (1 if running else 0),
+            **self._extra,
         }
 
     def _write_snapshot_locked(self) -> None:
@@ -250,6 +268,7 @@ def _progress_of(stage: str) -> float:
         "取音源": 0.2,
         "分离人声/伴奏": 0.45,
         "去混响": 0.6,
+        "推理中": 0.35,
         "换声": 0.8,
         "混音": 0.95,
         "完成": 1.0,
