@@ -18,6 +18,8 @@ runner_python: ""
 source: bilibili
 # 搜索结果里默认选第几个（0 起）
 pick_index: 0
+# 跳过人声分离：整首当人声处理，成品没有伴奏（调试用）
+skip_uvr: false
 # 跳过换声：只做人声分离（用来快速试听，不跑 RVC）
 skip_rvc: false
 # 换声用的 RVC 模型（相对 app_root 或绝对路径）。
