@@ -1126,24 +1126,32 @@ class NanamiCoverPlugin(PluginBase):
             raw = str(getattr(settings, "model_dir", "") or "").strip()
             if raw:
                 roots.append(str(Path(raw).expanduser()))
-        try:
-            for _python, root in self._runner.candidates() if self._runner else []:
-                roots.append(str(Path(root) / "data" / "models" / "uvr_models"))
-                roots.append(str(Path(root) / "data" / "models" / "uvr_deecho"))
-        except Exception:  # noqa: BLE001
-            logger.debug("nanami_cover: 探测流水线安装失败", exc_info=True)
-        try:
-            from plugins.nanami_cover.cover import _candidate_app_roots
-
-            for root in _candidate_app_roots():
-                if not (Path(root) / "live" / "music_cover_pipeline.py").is_file():
-                    continue        # 不像安装目录（比如回收站、别的项目），跳过
-                roots.append(str(Path(root) / "data" / "models" / "uvr_models"))
-                roots.append(str(Path(root) / "data" / "models" / "uvr_deecho"))
-        except Exception:  # noqa: BLE001
-            logger.debug("nanami_cover: 罗列候选安装失败", exc_info=True)
         root = _installed_root(settings)
-        roots.extend((str(root / "data/models/uvr_models"), str(root / "tmp/svc_test/cache/uvr_models")))
+        is_isolated_svc = (settings is None or settings.conversion_engine == "svc") and not (
+            settings and str(getattr(settings, "app_root", "") or "").strip()
+        )
+        if not is_isolated_svc:
+            try:
+                for _python, cand_root in self._runner.candidates() if self._runner else []:
+                    roots.append(str(Path(cand_root) / "data" / "models" / "uvr_models"))
+                    roots.append(str(Path(cand_root) / "data" / "models" / "uvr_deecho"))
+            except Exception:  # noqa: BLE001
+                logger.debug("nanami_cover: 探测流水线安装失败", exc_info=True)
+            try:
+                from plugins.nanami_cover.cover import _candidate_app_roots
+
+                for cand_root in _candidate_app_roots():
+                    if not (Path(cand_root) / "live" / "music_cover_pipeline.py").is_file():
+                        continue        # 不像安装目录（比如回收站、别的项目），跳过
+                    roots.append(str(Path(cand_root) / "data" / "models" / "uvr_models"))
+                    roots.append(str(Path(cand_root) / "data" / "models" / "uvr_deecho"))
+            except Exception:  # noqa: BLE001
+                logger.debug("nanami_cover: 罗列候选安装失败", exc_info=True)
+        roots.extend((
+            str(root / "data/models/uvr_models"),
+            str(root / "data/models/uvr_deecho"),
+            str(root / "tmp/svc_test/cache/uvr_models"),
+        ))
         seen: list[str] = []
         for item in roots:
             if item not in seen:

@@ -491,8 +491,9 @@ class CoverRunner:
         if cfg.app_root:
             roots.append(Path(cfg.app_root).expanduser().resolve())
         if cfg.conversion_engine == "svc":
-            roots.append(svc.INSTALL_ROOT)
-        roots.extend(_candidate_app_roots())
+            roots.append(svc.INSTALL_ROOT.resolve())
+        else:
+            roots.extend(_candidate_app_roots())
         out: list[tuple[Path, Path]] = []
         seen: set[tuple[str, str]] = set()
         for root in roots:
