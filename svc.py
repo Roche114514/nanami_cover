@@ -320,13 +320,214 @@ def _ref_status(path):
         return False, 0.0
 
 
+CHARACTER_REF_PREFIX = "character:"
+
+
+def _load_characters_yaml(app_root):
+    path = Path(app_root) / "data" / "config" / "characters.yaml"
+    if not path.is_file():
+        return []
+    try:
+        import yaml
+        data = yaml.safe_load(path.read_text(encoding="utf-8", errors="ignore"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _audio_duration_key(path):
+    ok, dur = _ref_status(path)
+    if not ok:
+        return None
+    try:
+        size = path.stat().st_size
+    except OSError:
+        size = 0
+    return (dur, size)
+
+
+def list_character_refs(app_root):
+    """Aggregate each character's dry-vocal WAVs and pick the longest valid clip."""
+    root = Path(app_root).resolve()
+    buckets = {}
+    order = []
+
+    def ensure_bucket(key, name):
+        norm = str(key or name or "").strip()
+        if not norm:
+            return None
+        lk = norm.casefold()
+        if lk not in buckets:
+            buckets[lk] = {
+                "key": norm,
+                "name": str(name or norm).strip() or norm,
+                "aliases": set(),
+                "files": {},
+            }
+            order.append(lk)
+        b = buckets[lk]
+        if name and b["name"] == b["key"]:
+            b["name"] = str(name).strip()
+        b["aliases"].add(norm.casefold())
+        b["aliases"].add(b["name"].casefold())
+        return b
+
+    def add_wav(bucket, wav_path):
+        try:
+            resolved = Path(wav_path).resolve()
+        except OSError:
+            return
+        if not resolved.is_file() or resolved.suffix.lower() != ".wav":
+            return
+        bucket["files"][str(resolved).casefold()] = resolved
+
+    def add_dir_wavs(bucket, directory):
+        if directory.is_dir():
+            for wav in _wav_files(directory):
+                add_wav(bucket, wav)
+
+    # 1. Characters declared in data/config/characters.yaml
+    for item in _load_characters_yaml(root):
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        prefix = str(item.get("sprite_prefix") or "").strip()
+        if not (name or prefix):
+            continue
+        key = prefix or name
+        bucket = ensure_bucket(key, name or key)
+        if bucket is None:
+            continue
+        if prefix:
+            bucket["aliases"].add(prefix.casefold())
+        ref_raw = str(item.get("refer_audio_path") or "").strip()
+        if ref_raw:
+            ref_p = rooted_path(ref_raw, root)
+            add_wav(bucket, ref_p)
+            if ref_p.parent.is_dir() and ref_p.parent.parent.name in ("models", "speech"):
+                bucket["aliases"].add(ref_p.parent.name.casefold())
+                add_dir_wavs(bucket, ref_p.parent)
+        seen_dirs = set()
+        for sp in item.get("sprites") or ():
+            if not isinstance(sp, dict):
+                continue
+            vp = str(sp.get("voice_path") or "").strip()
+            if not vp:
+                continue
+            vp_path = rooted_path(vp, root)
+            add_wav(bucket, vp_path)
+            if vp_path.parent not in seen_dirs and vp_path.parent.is_dir():
+                seen_dirs.add(vp_path.parent)
+                if vp_path.parent.parent.name in ("speech", "models"):
+                    bucket["aliases"].add(vp_path.parent.name.casefold())
+                    add_dir_wavs(bucket, vp_path.parent)
+        for alias in list(bucket["aliases"]):
+            for base_sub in ("data/speech", "data/models"):
+                folder = root / base_sub
+                if not folder.is_dir():
+                    continue
+                for child in folder.iterdir():
+                    if child.is_dir() and child.name.casefold() == alias:
+                        add_dir_wavs(bucket, child)
+
+    # 2. Standalone folders under data/speech/* and data/models/* not listed in characters.yaml
+    for directory, clips in _source_dirs(root):
+        dlow = directory.name.casefold()
+        matched = next((buckets[k] for k in order if dlow in buckets[k]["aliases"]), None)
+        if matched is None:
+            matched = ensure_bucket(directory.name, directory.name)
+        if matched is not None:
+            for wav in clips:
+                add_wav(matched, wav)
+
+    # 3. Synthesized reference clips under data/nanami_cover/svc_refs and legacy tmp/svc_test/refs
+    for ref_dir in (root / REF_ROOT, root / TEST_ROOT / "refs"):
+        if not ref_dir.is_dir():
+            continue
+        for wav in _wav_files(ref_dir):
+            stem_low = wav.stem.casefold()
+            for k in order:
+                b = buckets[k]
+                if any(stem_low == a or stem_low.startswith(a + "_") or stem_low.startswith(a + "-")
+                       for a in b["aliases"] if a):
+                    add_wav(b, wav)
+
+    results = []
+    for k in order:
+        b = buckets[k]
+        scored = []
+        for wav in b["files"].values():
+            score = _audio_duration_key(wav)
+            if score is not None:
+                scored.append((score, wav))
+        if not scored:
+            continue
+        scored.sort(key=lambda item: item[0], reverse=True)
+        (best_dur, _best_size), best_path = scored[0]
+        results.append({
+            "key": b["key"],
+            "value": f"{CHARACTER_REF_PREFIX}{b['key']}",
+            "name": b["name"],
+            "aliases": b["aliases"],
+            "path": best_path,
+            "duration_s": best_dur,
+            "clip_count": len(scored),
+        })
+    return results
+
+
+def resolve_character_ref(selector, app_root):
+    raw = str(selector or "").strip()
+    if raw.lower().startswith(CHARACTER_REF_PREFIX):
+        raw = raw[len(CHARACTER_REF_PREFIX):].strip()
+    if not raw:
+        return None
+    target = raw.casefold()
+    for item in list_character_refs(app_root):
+        if item["key"].casefold() == target or item["name"].casefold() == target or target in item["aliases"]:
+            return item
+    return None
+
+
+def resolve_ref_audio(ref_value, app_root, character_name=""):
+    """Resolve either `character:<key>`, an explicit path, or automatic character longest dry vocal."""
+    raw = str(ref_value or "").strip()
+    if raw.lower().startswith(CHARACTER_REF_PREFIX):
+        found = resolve_character_ref(raw, app_root)
+        return found["path"] if found else None
+    if raw:
+        return rooted_path(raw, app_root)
+    return default_ref_audio(app_root, character_name=character_name)
+
+
+def ref_display_label(ref_value, app_root, character_name=""):
+    raw = str(ref_value or "").strip()
+    if raw.lower().startswith(CHARACTER_REF_PREFIX):
+        found = resolve_character_ref(raw, app_root)
+        return found["name"] if found else raw[len(CHARACTER_REF_PREFIX):]
+    if not raw and character_name:
+        found = resolve_character_ref(character_name, app_root)
+        if found:
+            return found["name"]
+    path = resolve_ref_audio(raw, app_root, character_name=character_name)
+    return path.stem if path else ""
+
+
 def list_ref_audio_choices(app_root, current_ref=""):
     options = {}
+    for item in list_character_refs(app_root):
+        dur_text = f"{item['duration_s']:.1f} 秒" if item["duration_s"] else "可用"
+        label = f"角色最长干声 | {item['name']}（{dur_text}，{item['path'].stem}）"
+        options[item["value"]] = {"value": item["value"], "label": label}
     for path, group in _ref_candidates(app_root):
         value = display_path(path, app_root)
         options[value] = _ref_choice(value, path, group)
     if current_ref and current_ref not in options:
-        options[current_ref] = _ref_choice(current_ref, rooted_path(current_ref, app_root), "已选")
+        if str(current_ref).lower().startswith(CHARACTER_REF_PREFIX):
+            name = str(current_ref)[len(CHARACTER_REF_PREFIX):]
+            options[current_ref] = {"value": current_ref, "label": f"角色最长干声 | {name}（未找到干声）"}
+        else:
+            options[current_ref] = _ref_choice(current_ref, rooted_path(current_ref, app_root), "已选")
     return list(options.values())
 
 
@@ -336,15 +537,22 @@ def _ref_choice(value, path, group):
         detail = f"{duration:.1f} 秒" if duration else f"{path.stat().st_size / 1024:.0f} KB"
     except OSError:
         detail = "文件不可用"
-    return {"value": value, "label": f"{group} · {path.stem}（{detail}）"}
+    return {"value": value, "label": f"{group} | {path.stem}（{detail}）"}
 
 
-def default_ref_audio(app_root):
+def default_ref_audio(app_root, character_name=""):
+    if character_name:
+        found = resolve_character_ref(character_name, app_root)
+        if found and _ref_status(found["path"])[0]:
+            return found["path"].resolve()
     for relative in (REF_ROOT / "nanami_ref_9s.wav", TEST_ROOT / "refs/nanami_ref_9s.wav",
                      Path("data/speech/nanami/ref.wav")):
         path = Path(app_root) / relative
         if _ref_status(path)[0]:
             return path.resolve()
+    chars = list_character_refs(app_root)
+    if chars:
+        return chars[0]["path"].resolve()
     return next((path.resolve() for path, _ in _ref_candidates(app_root) if _ref_status(path)[0]), None)
 
 
@@ -458,7 +666,7 @@ def probe_svc_env(cfg, app_root):
         python = resolve_svc_python(cfg.runner_python, app_root)
     repo = resolve_svc_repo(cfg.svc_repo, app_root)
     cache = resolve_svc_cache(cfg.svc_cache_dir, app_root)
-    ref = rooted_path(cfg.svc_ref_audio, app_root) if cfg.svc_ref_audio else default_ref_audio(app_root)
+    ref = resolve_ref_audio(cfg.svc_ref_audio, app_root, character_name=getattr(cfg, "character_name", ""))
     ref_ok, duration = _ref_status(ref) if ref else (False, 0.0)
     ffmpeg = resolve_ffmpeg(python, app_root)
     ffmpeg_ok = bool(ffmpeg)

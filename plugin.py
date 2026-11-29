@@ -237,12 +237,16 @@ class NanamiCoverPlugin(PluginBase):
         effective_skip_rvc = settings.skip_rvc if skip_rvc is None else skip_rvc
         engine = _conversion_engine(conversion_engine, settings.conversion_engine)
         root = _installed_root(settings)
-        ref = settings.svc_ref_audio if svc_ref_audio is None else svc_ref_audio
+        raw_ref = settings.svc_ref_audio if svc_ref_audio is None else svc_ref_audio
+        ref = raw_ref
         if engine == "svc" and not effective_skip_rvc:
-            ref_path = svc.rooted_path(ref, root) if ref else svc.default_ref_audio(root)
+            ref_path = svc.resolve_ref_audio(raw_ref, root, character_name=settings.character_name)
             ref = svc.display_path(ref_path, root) if ref_path else ""
         settings = replace(settings, conversion_engine=engine, svc_ref_audio=ref, skip_rvc=effective_skip_rvc)
-        voice_label = "" if effective_skip_rvc else Path(ref if engine == "svc" else settings.rvc_model).stem
+        voice_label = "" if effective_skip_rvc else (
+            svc.ref_display_label(raw_ref, root, character_name=settings.character_name)
+            if engine == "svc" else Path(settings.rvc_model).stem
+        )
         profile = _profile(settings, source, effective_skip_rvc, pitch_mode)
         keys = CoverCache.keys_for(title, source)
         if settings.cache and not bypass_cache and self._cache is not None:
@@ -1222,8 +1226,13 @@ def _display_path(path: Path, root: Path) -> str:
 
 
 def _reference_value(cfg: CoverSettings, root: Path) -> str:
-    ref = svc.default_ref_audio(root) if not cfg.svc_ref_audio else None
-    return cfg.svc_ref_audio or (svc.display_path(ref, root) if ref else "")
+    if cfg.svc_ref_audio:
+        return cfg.svc_ref_audio
+    char_ref = svc.resolve_character_ref(cfg.character_name, root) if cfg.character_name else None
+    if char_ref:
+        return char_ref["value"]
+    ref = svc.default_ref_audio(root, character_name=cfg.character_name)
+    return svc.display_path(ref, root) if ref else ""
 
 
 def _as_bool(value: object) -> bool:
@@ -1494,9 +1503,10 @@ def _profile(settings, source: str, skip_rvc: bool, pitch_mode: str = "") -> str
     ref_version = ""
     if reference and settings.conversion_engine == "svc" and not skip_rvc:
         try:
-            path = svc.rooted_path(reference, root)
-            stat = path.stat()
-            ref_version = f"{path}:{stat.st_size}:{stat.st_mtime_ns}"
+            path = svc.resolve_ref_audio(reference, root, character_name=settings.character_name)
+            if path:
+                stat = path.stat()
+                ref_version = f"{path}:{stat.st_size}:{stat.st_mtime_ns}"
         except OSError:
             pass
     return "|".join([

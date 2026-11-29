@@ -2155,7 +2155,7 @@ def run_request(request: dict, root: Path, pipeline: Path,
         mix_mode = request.get("svc_mix_mode") or ("auto_loudness" if engine == "svc" else "fixed_gain")
         karaoke_model = str(request.get("karaoke_model") or ("duality_mix" if engine == "svc" else "duality_vocals"))
         if engine == "svc" and not request.get("skip_rvc"):
-            reference = svc.rooted_path(svc_ref, svc_root) if svc_ref else svc.default_ref_audio(svc_root)
+            reference = svc.resolve_ref_audio(svc_ref, svc_root)
             if reference is None or not reference.is_file():
                 raise FileNotFoundError("找不到 SVC 参考音色，请在唱歌设置中选择参考音色或一键合成参考干声")
             svc_ref = str(reference)
