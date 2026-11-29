@@ -35,18 +35,30 @@ STATE_CANCELLED = "cancelled"
 
 # 日志关键词 → 阶段（用于把子进程的输出翻译成"她做到哪一步了"）
 _STAGE_HINTS: tuple[tuple[str, str], ...] = (
+    ("SVC：", "SVC 换声"),
+    ("准备参考音色", "准备参考音色"),
+    ("Seed-VC", "SVC 换声"),
+    ("参考音色", "准备参考音色"),
+    ("净化音高", "SVC 换声"),
+    ("响度匹配", "混音"),
+    ("和声分离", "分离人声/伴奏"),
+    ("正在找音源", "取音源"),
+    ("搜索「", "取音源"),
     ("B站：", "取音源"),
+    ("测速 ", "取音源"),
+    ("复用上次下载", "取音源"),
     ("音频流已下载", "取音源"),
+    ("源音频：", "取音源"),
     ("本地文件", "取音源"),
-    # audio-separator 那两条通道（Roformer）原来的日志关键词没进这张表——
-    # 结果推理在跑，界面却一直停在「取音源」（实测就是这样"卡死"的观感）。
-    ("分离人声/伴奏（audio-separator）", "分离人声/伴奏"),
-    ("分离产物", "分离人声/伴奏"),
+    # audio-separator 与 TensorRT 两条通道的日志都要命中，避免界面一直停在「准备 / 取音源」。
+    ("两段分离", "分离人声/伴奏"),
+    ("三轨分离", "分离人声/伴奏"),
+    ("人声分离", "分离人声/伴奏"),
     ("分离人声/伴奏", "分离人声/伴奏"),
+    ("分离产物", "分离人声/伴奏"),
     ("uvr_runner", "分离人声/伴奏"),
     ("人声：", "分离人声/伴奏"),
-    ("去混响（audio-separator）", "去混响"),
-    ("去混响产物", "去混响"),
+    ("去混响", "去混响"),
     ("deecho", "去混响"),
     ("已去混响", "去混响"),
     ("仍在推理", "推理中"),
@@ -69,6 +81,8 @@ class QueueItem:
     queued_at: float = field(default_factory=time.time)
     started_at: float = 0.0
     finished_at: float = 0.0
+    engine: str = ""
+    voice_label: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -95,9 +109,11 @@ class CoverQueue:
         self._extra: dict[str, Any] = {}
 
     # ── 对外 ────────────────────────────────────────────────────────────
-    def submit(self, *, title: str, source: str, run: Callable[[str], tuple[bool, str]]) -> QueueItem:
+    def submit(self, *, title: str, source: str, run: Callable[[str], tuple[bool, str]],
+               engine: str = "", voice_label: str = "") -> QueueItem:
         """入队。`run(item_id) -> (ok, note)` 在轮到它时被执行。"""
-        item = QueueItem(id=uuid.uuid4().hex[:8], title=str(title or "").strip(), source=str(source or ""))
+        item = QueueItem(id=uuid.uuid4().hex[:8], title=str(title or "").strip(), source=str(source or ""),
+                         engine=engine, voice_label=voice_label)
         item.run = run  # type: ignore[attr-defined]
         with self._lock:
             self._items.append(item)
@@ -135,9 +151,11 @@ class CoverQueue:
                     return True
         return False
 
-    def record_replay(self, *, title: str, source: str, output: str, note: str = "缓存命中") -> QueueItem:
+    def record_replay(self, *, title: str, source: str, output: str, note: str = "缓存命中",
+                      engine: str = "", voice_label: str = "") -> QueueItem:
         """记一条"直接放出来"的记录（不做流水线），让它也出现在页面的最近列表里。"""
-        item = QueueItem(id=uuid.uuid4().hex[:8], title=str(title or "").strip(), source=str(source or ""))
+        item = QueueItem(id=uuid.uuid4().hex[:8], title=str(title or "").strip(), source=str(source or ""),
+                         engine=engine, voice_label=voice_label)
         item.state = STATE_DONE
         item.stage = note
         item.progress = 1.0
@@ -184,7 +202,7 @@ class CoverQueue:
             if progress > item.progress:
                 item.progress = progress
                 changed = True
-            if changed:
+            if changed or item.stage == "SVC 换声":
                 self._write_snapshot_locked()
 
     # ── 内部 ────────────────────────────────────────────────────────────
@@ -268,6 +286,8 @@ def _progress_of(stage: str) -> float:
         "取音源": 0.2,
         "分离人声/伴奏": 0.45,
         "去混响": 0.6,
+        "准备参考音色": 0.68,
+        "SVC 换声": 0.80,
         "推理中": 0.35,
         "换声": 0.8,
         "混音": 0.95,

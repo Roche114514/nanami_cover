@@ -1,18 +1,21 @@
 # 七海千秋 · 唱歌
 #
-# 说明：插件本身**不带** torch / UVR / RVC 这些重依赖，它用子进程去调另一个"能跑流水线"的解释器。
-# 所以下面两个路径是这套东西能不能跑起来的关键。
+# 分离、换声在独立进程中运行。Seed-VC 使用参考干声，RVC 使用训练模型。
 
 enabled: true
 # 用哪个角色的身份唱（她做完会把成品当这个角色的语音推回聊天）
 character_name: 七海千秋
 
 # 跑重活的那个安装目录：里面要有 live/music_cover_pipeline.py，并且它的 runtime 装了
-# torch / audio-separator / rvc-python。
+# torch / audio-separator。使用 RVC 时还需要 rvc-python。
 # 留空 = 自动探测（环境变量 SHINSEKAI_COVER_APP_ROOT → 同级目录里带这个流水线的安装）。
 app_root: ""
 # 那个安装的解释器；留空 = <app_root>/runtime/python.exe
 runner_python: ""
+# Seed-VC 的独立解释器、仓库和缓存目录。留空自动探测现有环境，缓存位于 F 盘。
+svc_python: ""
+svc_repo: ""
+svc_cache_dir: ""
 
 # 音源：local（本地文件 / 直链）｜bilibili｜youtube
 source: bilibili
@@ -20,8 +23,16 @@ source: bilibili
 pick_index: 0
 # 跳过人声分离：整首当人声处理，成品没有伴奏（调试用）
 skip_uvr: false
-# 跳过换声：只做人声分离（用来快速试听，不跑 RVC）
+# 跳过换声：只做人声处理和混音，保留原唱音色
 skip_rvc: false
+# svc = 用短参考干声做零样本换声；rvc = 使用下面的训练模型。
+conversion_engine: svc
+# 留空优先自动选择七海的 9 秒参考干声，也可在设置中选择或合成。
+svc_ref_audio: ""
+# 扩散步数默认 30（10–50），引导强度默认 0.55（0–1.5）。净化音高可减少低八度伴唱干扰和短时音高异常。
+svc_steps: 30
+svc_cfg_rate: 0.55
+svc_f0_clean: true
 # 换声用的 RVC 模型（相对 app_root 或绝对路径）。
 # 仓库里**不包含模型文件**，请填你自己的 .pth / .index（放在 app_root/data/models/rvc/ 下最省事）。
 rvc_model: data/models/rvc/XC5.pth
@@ -37,7 +48,9 @@ pitch_mode: auto
 pitch_target_hz: 300
 # 自动移调的上限（半音）。太大音质会崩，24 就是两个八度。
 pitch_max_shift: 24
-# 混音时人声的增益（伴奏固定 1.0）。她的声音被伴奏压住就调到 1.3–1.6
+# auto_loudness = 按伴奏有效响度匹配人声；fixed_gain = 沿用固定增益混音。
+svc_mix_mode: auto_loudness
+# 自动匹配时 1.0 是基准，可以在 0.6–1.6 之间微调。
 vocal_gain: 1.3
 # 去混响（FoxJoy VR-DeEchoAggressive）：MV 的人声带混响，不去掉的话换声后发闷、发哑。
 # 需要 <app_root>/live/deecho_runner.py 和 <app_root>/data/models/uvr_deecho/。
@@ -50,14 +63,26 @@ skip_deecho: false
 #   melband_roformer_big_beta4.ckpt                            SDR 12.5
 #   model_bs_roformer_ep_317_sdr_12.9755.ckpt                  BS-Roformer（经典强档）
 separator_model: vocals_mel_band_roformer.ckpt
+# 分离速度档位：2 快速、4 均衡、8 精细
+sep_overlap: 2
+# 和声处理：
+#   keep   = 三轨分离（保留原曲和声，不走 RVC 换声，直接混入成品，推荐）
+#   triple = 三轨分离（丢弃伴唱，只保留主唱）
+#   off    = 老链路（只做两轨分离，和声随主唱一起进换声）
+harmony_mode: keep
+# duality_mix 从原始混音分主唱与伴唱；duality_vocals 沿用完整人声输入。
+# 也可以填写已下载的 Karaoke Roformer .ckpt，对完整人声做第二次分离。
+karaoke_model: duality_mix
 
 # 去混响模型（audio-separator 通道）。留空 = 原来的 FoxJoy VR-DeEchoAggressive，
-# 它压得狠、容易把人声削薄（"失真太多"就是它）。更温和的选项：
+# 它压得狠、容易把人声削薄（"失真太多"就是它）。更温和的选项（都是 audio-separator 认的文件名）：
 #   dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt   Roformer 温和版（推荐，~900MB）
 #   dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt                   Roformer 标准版
-#   MDX23C-De-Reverb                                                    MDX23C（aufr33，体积小）
-#   UVR-De-Reverb                                                       VR（aufr33，体积小、比 aggressive 温和）
-dereverb_model: dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt
+#   MDX23C-De-Reverb-aufr33-jarredou.ckpt                                MDX23C（aufr33，体积小）
+#   UVR-De-Reverb-aufr33-jarredou.pth                                    VR（aufr33，体积小、比 aggressive 温和）
+# 默认用新版 BS-Roformer（SDR 22.5，195 MB）：比 mel_band 温和版多削 5 个百分点，
+# 模型小 4 倍；实测整首 40s 左右。想换回温和版就写 less_aggressive 那个名字。
+dereverb_model: dereverb_bs_roformer_anvuew_sdr_22.5050.ckpt
 # 去混响模型的缓存目录；留空 = <app_root>/data/models/uvr_models（与 UVR 分离共用）
 model_dir: ""
 # 唱过的歌直接放出来，不重跑流水线（换了模型 / index_rate 会自动失效重做）

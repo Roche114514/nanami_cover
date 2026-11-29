@@ -21,29 +21,31 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from sdk.plugin import PluginBase
 
 from .cover import CoverJob, CoverRunner, CoverSettings, SettingsStore, sing_query_of
-from .cover import _looks_like_path, wants_original_pitch
+from .cover import _SVC_KEYS, _conversion_engine, _looks_like_path, wants_original_pitch
 from .cache import CoverCache
+from . import downloads, svc, svc_setup
 from .player import Player, PygameBackend
 from .queue import CoverQueue, STATE_QUEUED
+from .sep_runner import validate_overlap
 
 logger = logging.getLogger(__name__)
 
 PLUGIN_ID = "community.nanami.cover"
 PLUGIN_DESCRIPTION = (
-    "在对话里点歌：她说一句「好，我去找谱子」，后台跑 UVR 分离 + RVC 换声 + 混音，"
+    "在对话里点歌：她说一句「好，我去找谱子」，后台跑人声分离、Seed-VC 或 RVC 换声及混音，"
     "做完把成品当她的语音推回聊天。重活交给能跑 torch 的那个解释器，插件本身不带依赖。"
 )
 
-
 class NanamiCoverPlugin(PluginBase):
     plugin_id = PLUGIN_ID
-    plugin_version = "0.5.0"
+    plugin_version = "0.8.1"
     plugin_name = "七海千秋 · 唱歌"
 
     def __init__(self) -> None:
@@ -73,6 +75,7 @@ class NanamiCoverPlugin(PluginBase):
     # ── 生命周期 ────────────────────────────────────────────────────────
     def initialize(self, register, plugin_root: Path, host) -> None:
         code_dir = Path(__file__).resolve().parent
+        downloads.set_snapshot_path(code_dir / "web" / "downloads.json")
         state_root = _state_root(host, code_dir)
         self._store = SettingsStore(_settings_path(code_dir, state_root))
         self._state_root = state_root
@@ -111,8 +114,27 @@ class NanamiCoverPlugin(PluginBase):
         ok, detail = self._runner.check_deps()
         if ok:
             logger.info("nanami_cover: 依赖自检通过")
+            if os.environ.get("NANAMI_COVER_PREWARM", "1").strip().lower() not in ("0", "false", "no", "off"):
+                threading.Thread(target=self._runner.prewarm, name="nanami-cover-prewarm", daemon=True).start()
         else:
             logger.warning("nanami_cover: 依赖自检没过，点歌会失败：%s", detail)
+
+    def shutdown(self) -> None:
+        """宿主退出时收掉常驻的重活进程（不然它会带着 1~3 GB 显存留在那儿）。
+
+        正常退出时 worker 自己也会因为 stdin 关掉而退出；这里只是提前一点，
+        顺便停播放器。
+        """
+        try:
+            if self._runner is not None:
+                self._runner.stop()
+        except Exception:  # noqa: BLE001
+            logger.debug("nanami_cover: 停常驻进程失败", exc_info=True)
+        try:
+            if getattr(self, "_player", None) is not None:
+                self._player.stop()
+        except Exception:  # noqa: BLE001
+            logger.debug("nanami_cover: 停播放器失败", exc_info=True)
 
     # ── 对话入口 ①：从用户那句话里认出来 ───────────────────────────────
     def _on_before_chat(self, context: Any) -> None:
@@ -201,6 +223,9 @@ class NanamiCoverPlugin(PluginBase):
         pick_index: int = 0,
         skip_rvc: bool | None = None,
         pitch_mode: str = "",
+        conversion_engine: str = "",
+        svc_ref_audio: str | None = None,
+        bypass_cache: bool = False,
     ) -> tuple[bool, str]:
         settings = self._store.get() if self._store else None
         if settings is None or self._queue is None or self._runner is None:
@@ -209,16 +234,24 @@ class NanamiCoverPlugin(PluginBase):
         if not title:
             return False, "没说唱哪首"
 
-        # None = 交给设置页决定；只有显式传值才覆盖
         effective_skip_rvc = settings.skip_rvc if skip_rvc is None else skip_rvc
+        engine = _conversion_engine(conversion_engine, settings.conversion_engine)
+        root = _installed_root(settings)
+        ref = settings.svc_ref_audio if svc_ref_audio is None else svc_ref_audio
+        if engine == "svc" and not effective_skip_rvc:
+            ref_path = svc.rooted_path(ref, root) if ref else svc.default_ref_audio(root)
+            ref = svc.display_path(ref_path, root) if ref_path else ""
+        settings = replace(settings, conversion_engine=engine, svc_ref_audio=ref, skip_rvc=effective_skip_rvc)
+        voice_label = "" if effective_skip_rvc else Path(ref if engine == "svc" else settings.rvc_model).stem
         profile = _profile(settings, source, effective_skip_rvc, pitch_mode)
         keys = CoverCache.keys_for(title, source)
-        if settings.cache and self._cache is not None:
+        if settings.cache and not bypass_cache and self._cache is not None:
             hit = self._cache.lookup(keys, profile)
             if hit:
                 output = str(hit.get("output") or "")
                 logger.info("nanami_cover: 缓存命中《%s》→ %s", title, output)
-                self._queue.record_replay(title=title, source=source, output=output)
+                self._queue.record_replay(title=title, source=source, output=output,
+                                          engine=engine, voice_label=voice_label)
                 display = str(hit.get("title") or title)
                 self._deliver(CoverJob(query=title, source=source, pick_index=0,
                                        skip_rvc=effective_skip_rvc,
@@ -229,13 +262,17 @@ class NanamiCoverPlugin(PluginBase):
         def run(item_id: str) -> tuple[bool, str]:
             self._queue.update(item_id, stage="准备")
             outcome: dict[str, object] = {}
+            completed = threading.Event()
 
             def on_done(job: CoverJob) -> None:
                 # 交付前把 B 站原标题补上：日志里已经抓到过，晚一步就只剩 BV 号可显示
                 if not job.title_hint:
                     job.title_hint = self._titles.get(item_id, "")
                 outcome["job"] = job
-                self._deliver(job)
+                try:
+                    self._deliver(job)
+                finally:
+                    completed.set()
 
             started, note = self._runner.start(
                 title,
@@ -245,14 +282,15 @@ class NanamiCoverPlugin(PluginBase):
                 source=source,
                 pick_index=pick_index,
                 skip_rvc=skip_rvc,
+                conversion_engine=engine,
+                svc_ref_audio=ref,
+                bypass_cache=bypass_cache,
+                settings_snapshot=settings,
                 on_log=lambda text: self._track(item_id, text),
             )
             if not started:
                 return False, note
-            for _ in range(9000):                      # 最多等 15 分钟（runner 自己也有超时）
-                if "job" in outcome:
-                    break
-                _sleep(0.2)
+            completed.wait(settings.timeout + 10)
             job = outcome.get("job")
             if isinstance(job, CoverJob) and not job.title_hint:
                 job.title_hint = self._titles.pop(item_id, "")
@@ -268,7 +306,7 @@ class NanamiCoverPlugin(PluginBase):
             error = getattr(job, "error", "") or "没出成品"
             return False, str(error)[:180]
 
-        item = self._queue.submit(title=title, source=source, run=run)
+        self._queue.submit(title=title, source=source, run=run, engine=engine, voice_label=voice_label)
         position = self._queue.snapshot().get("pending") or 1
         if position > 1:
             return True, f"《{title}》已排队（前面还有 {int(position) - 1} 首）"
@@ -315,7 +353,28 @@ class NanamiCoverPlugin(PluginBase):
         )
         logger.info("nanami_cover: 已注册「点歌台」页面")
 
-    # ── 插件设置页（宿主用 schema 渲染，不用自己写 HTML）────────────────
+        # 「唱歌设置」也是自己写的 HTML：宿主那套 schema 页面把保存/动作按钮全塞进
+        # 底部一条固定栏里，改不动。用自己的页面才能做到"保存固定在右上角、
+        # 下载/刷新放进「处理步骤」卡片内"。
+        settings_entry = code_dir / "web" / "settings.html"
+        if settings_entry.is_file():
+            register.register_frontend_page(
+                FrontendPageContribution(
+                    page_id="cover_settings",
+                    title="唱歌设置",
+                    entry=str(settings_entry),
+                    kind="settings",
+                    # description 留空：页头那段话移到了 iframe 里（顶栏副标题），
+                    # 否则宿主的说明段会把"保存"挤到圈外去
+                    description="",
+                    order=61.0,
+                )
+            )
+            logger.info("nanami_cover: 已注册「唱歌设置」页面（自带 HTML）")
+        else:
+            logger.warning("nanami_cover: 找不到 %s，设置页退回宿主渲染", settings_entry)
+
+    # ── 插件设置页：自带 HTML（宿主只负责 iframe），schema 仍然是字段的唯一来源 ──
     def _register_settings(self, register) -> None:
         from sdk.types import FrontendConfigAction, FrontendConfigContribution
 
@@ -329,10 +388,10 @@ class NanamiCoverPlugin(PluginBase):
             FrontendConfigContribution(
                 page_id="cover_settings",
                 title="唱歌设置",
-                description=(
-                    "选换声模型、开关每一道处理、调音色。保存后下一首生效。"
-                    "模型列表在打开本页时扫描 data/models/rvc/，新放进去的模型要重载插件才会出现。"
-                ),
+                # description 必须留空：宿主会把配置页的 description 补给同 id 的前端页面，
+                # 那一段会把 iframe 往下推，保存按钮就落不到右上角了。
+                # 说明文案在 web/settings.html 的顶栏里。
+                description="",
                 order=61.0,
                 schema=schema,
                 load_values=self._settings_values,
@@ -341,11 +400,37 @@ class NanamiCoverPlugin(PluginBase):
                     FrontendConfigAction(
                         id="download_model",
                         label="下载选中的模型",
-                        description="把下拉里标着 ⬇ 的模型下到本地（进度看日志）",
+                        description="把下拉里标着 ⬇ 的模型下到本地；下完点「刷新模型状态」",
                         variant="primary",
                         order=10.0,
                         run=self._download_selected_model,
                     ),
+                    FrontendConfigAction(
+                        id="refresh_models",
+                        label="刷新模型状态",
+                        description="重新扫一遍模型目录和下载进度（不用重启，也不用刷新页面）",
+                        variant="ghost",
+                        order=11.0,
+                        run=self._refresh_model_status,
+                    ),
+                    FrontendConfigAction(id="cancel_download", label="取消下载", order=10.1,
+                                         run=self._cancel_download),
+                    FrontendConfigAction(id="clear_downloads", label="清除下载记录", order=10.2,
+                                         run=self._clear_downloads),
+                    FrontendConfigAction(id="probe_svc", label="检查 Seed-VC", order=12.0,
+                                         run=self._probe_svc),
+                    FrontendConfigAction(id="svc_setup_status", label="检查一键配置状态", order=12.1,
+                                         run=self._svc_setup_status),
+                    FrontendConfigAction(id="setup_svc_env", label="一键配置 SVC 环境", variant="primary", order=12.2,
+                                         run=self._setup_svc_env),
+                    FrontendConfigAction(id="build_svc_ref", label="一键合成参考干声", order=13.0,
+                                         run=self._build_svc_ref),
+                    FrontendConfigAction(id="submit_cover", label="点歌", order=14.0,
+                                         run=self._submit_cover),
+                    FrontendConfigAction(id="cancel_cover", label="取消排队", order=15.0,
+                                         run=self._cancel_cover),
+                    FrontendConfigAction(id="skip_cover", label="切歌", order=16.0,
+                                         run=self._skip_cover),
                 ],
             )
         )
@@ -353,60 +438,106 @@ class NanamiCoverPlugin(PluginBase):
 
     def _settings_schema(self) -> list[dict[str, Any]]:
         global _SETTINGS_HINT, _MODEL_DIRS_HINT
-        cfg = self._store.get() if self._store else None
+        cfg = self._store.get() if self._store else CoverSettings()
         _SETTINGS_HINT = cfg
         _MODEL_DIRS_HINT = self._model_dirs()
         root = _installed_root(cfg)
         pth = _model_choices(root, cfg.rvc_model if cfg else "", ".pth")
         idx = _model_choices(root, cfg.rvc_index if cfg else "", ".index")
-        current = cfg or CoverSettings()
+        current = cfg
+        ref = _reference_value(cfg, root)
+        svc_visible = {"rvc": True, "conversion_engine": "svc"}
+        rvc_visible = {"rvc": True, "conversion_engine": "rvc"}
         return [
             {
+                # 没有字段的"状态卡"：宿主把 group.description 当普通正文渲染，
+                # 而它每次读页面都会重建（_settings_values → _refresh_schema），
+                # 所以点一下「刷新模型状态」这里就是最新的 ⬇/✓/百分比。
+                "id": "models",
+                "title": "模型状态",
+                "description": self._model_status_text(),
+                "fields": [],
+            },
+            {
+                "id": "engine",
+                "title": "换声引擎与音色",
+                "fields": [
+                    {"key": "rvc", "label": "启用换声", "type": "checkbox", "defaultValue": current.rvc},
+                    {"key": "conversion_engine", "label": "换声引擎", "type": "select",
+                     "defaultValue": current.conversion_engine, "visibleWhen": {"rvc": True},
+                     "options": [
+                         {"value": "svc", "label": "Seed-VC（参考干声）"},
+                         {"value": "rvc", "label": "RVC（训练模型）"},
+                     ]},
+                    {"key": "svc_ref_audio", "label": "参考音色", "type": "select",
+                     "defaultValue": ref, "visibleWhen": svc_visible, "span": "full",
+                     "options": [{"value": "", "label": "自动选择"},
+                                 *svc.list_ref_audio_choices(root, ref)]},
+                    {"key": "svc_ref_preset_dir", "label": "参考干声来源", "type": "select",
+                     "defaultValue": "", "visibleWhen": svc_visible, "span": "full",
+                     "options": [{"value": "", "label": "选择角色语音目录"}, *svc.list_ref_source_dirs(root)]},
+                    {"key": "svc_steps", "label": "扩散步数", "type": "integer",
+                     "defaultValue": current.svc_steps, "min": 10, "max": 50, "step": 1,
+                     "visibleWhen": svc_visible},
+                    {"key": "svc_cfg_rate", "label": "引导强度", "type": "number",
+                     "defaultValue": current.svc_cfg_rate, "min": 0.0, "max": 1.5, "step": 0.05,
+                     "visibleWhen": svc_visible},
+                    {"key": "svc_f0_clean", "label": "净化音高", "type": "checkbox",
+                     "defaultValue": current.svc_f0_clean, "visibleWhen": svc_visible},
+                    {"key": "rvc_model", "label": "模型（.pth）", "type": "select",
+                     "defaultValue": current.rvc_model, "options": pth, "visibleWhen": rvc_visible},
+                    {"key": "rvc_index", "label": "特征索引（.index）", "type": "select",
+                     "defaultValue": current.rvc_index, "options": idx, "visibleWhen": rvc_visible},
+                    {"key": "rvc_index_rate", "label": "音色贴合度", "type": "number",
+                     "defaultValue": current.rvc_index_rate, "min": 0.0, "max": 1.0, "step": 0.05,
+                     "description": "0.3 更贴原唱腔、更清楚；0.75 更像她本人录音但更糊。",
+                     "visibleWhen": rvc_visible},
+                ],
+            },
+            {
                 "id": "stage",
-                "title": "处理步骤",
+                "title": "纯净干音与分离",
                 "description": "每一道都可以单独关掉；关掉就不调用那个模型。",
                 "fields": [
                     {"key": "uvr", "label": "人声分离（UVR）", "type": "checkbox",
                      "defaultValue": current.uvr,
                      "description": "关掉就整首当人声处理，成品没有伴奏。"},
+                    {"key": "harmony_mode", "label": "和声处理", "type": "select",
+                     "description": "三轨分离可拆出原曲伴唱（可选保留原声混入成品，或丢弃）；老链路会把和声一起进换声",
+                     "defaultValue": cfg.harmony_mode or "keep",
+                     "options": [
+                         {"value": "keep", "label": "三轨分离（保留原曲和声不换声，推荐）"},
+                         {"value": "triple", "label": "三轨分离（丢弃伴唱）"},
+                         {"value": "off", "label": "老链路（两轨，和声进换声）"},
+                     ],
+                     "span": "full"},
+                    {"key": "karaoke_model", "label": "和声分离模型", "type": "select",
+                     "defaultValue": current.karaoke_model, "options": _karaoke_options(root, current.karaoke_model),
+                     "span": "full"},
                     {"key": "separator_model", "label": "分离模型", "type": "select",
                      "description": "质量·速度见标签",
                      "defaultValue": cfg.separator_model or "",
                      "options": _separator_options(root, cfg.separator_model),
                      "span": "full"},
-                    {"key": "rvc", "label": "换声（RVC）", "type": "checkbox",
-                     "defaultValue": current.rvc,
-                     "description": "关掉只做分离，保留原唱腔。用来快速试听。"},
+                    {"key": "sep_overlap", "label": "分离速度档位", "type": "select",
+                     "defaultValue": str(cfg.sep_overlap),
+                     "options": [
+                         {"value": "2", "label": "快速（overlap=2，推荐，快约 3 倍）"},
+                         {"value": "4", "label": "均衡（overlap=4）"},
+                         {"value": "8", "label": "精细（overlap=8，最慢）"},
+                     ]},
+                    {"key": "deecho", "label": "去混响", "type": "checkbox",
+                     "defaultValue": current.deecho},
                     {"key": "dereverb_model", "label": "去混响模型", "type": "select",
                      "description": "质量·速度见标签",
                      "defaultValue": cfg.dereverb_model or "",
                      "options": _dereverb_options(root, cfg.dereverb_model),
                      "span": "full"},
-                    {"key": "deecho", "label": "去混响", "type": "checkbox",
-                     "defaultValue": current.deecho,
-                     "description": "需要 live/deecho_runner.py 和 data/models/uvr_deecho/，缺了会自动跳过。"},
-                ],
-            },
-            {
-                "id": "model",
-                "title": "换声模型",
-                "description": "列表来源：<app_root>/data/models/rvc/ 与当前模型所在目录。",
-                "fields": [
-                    {"key": "rvc_model", "label": "模型（.pth）", "type": "select",
-                     "defaultValue": current.rvc_model, "options": pth,
-                     "visibleWhen": {"rvc": True}},
-                    {"key": "rvc_index", "label": "特征索引（.index）", "type": "select",
-                     "defaultValue": current.rvc_index, "options": idx,
-                     "description": "有就更好，没有也能换声。", "visibleWhen": {"rvc": True}},
-                    {"key": "rvc_index_rate", "label": "音色贴合度", "type": "number",
-                     "defaultValue": current.rvc_index_rate, "min": 0.0, "max": 1.0, "step": 0.05,
-                     "description": "0.3 更贴原唱腔、更清楚；0.75 更像她本人录音但更糊。",
-                     "visibleWhen": {"rvc": True}},
                 ],
             },
             {
                 "id": "voice",
-                "title": "音色与混音",
+                "title": "音高与混音",
                 "fields": [
                     {"key": "pitch_mode", "label": "音高", "type": "select",
                      "defaultValue": current.pitch_mode,
@@ -424,9 +555,15 @@ class NanamiCoverPlugin(PluginBase):
                     {"key": "pitch_max_up", "label": "偏低最多升", "type": "integer",
                      "defaultValue": cfg.pitch_max_up, "min": 0, "max": 12, "step": 1,
                      "description": "半音"},
+                    {"key": "svc_mix_mode", "label": "混音方式", "type": "select",
+                     "defaultValue": current.svc_mix_mode,
+                     "options": [
+                         {"value": "auto_loudness", "label": "自动响度匹配"},
+                         {"value": "fixed_gain", "label": "固定人声增益"},
+                     ]},
                     {"key": "vocal_gain", "label": "人声音量", "type": "number",
                      "defaultValue": current.vocal_gain, "min": 0.2, "max": 3.0, "step": 0.1,
-                     "description": "伴奏固定 1.0。她的声音被伴奏压住就调到 1.3 到 1.6。"},
+                     "description": "1.0 为自动匹配的基准。可在 0.6 到 1.6 之间微调。"},
                 ],
             },
             {
@@ -446,7 +583,7 @@ class NanamiCoverPlugin(PluginBase):
             },
             {
                 "id": "delivery",
-                "title": "交付",
+                "title": "交付与播放",
                 "fields": [
                     {"key": "deliver_audio", "label": "做完推回聊天", "type": "checkbox",
                      "defaultValue": current.deliver_audio,
@@ -477,6 +614,12 @@ class NanamiCoverPlugin(PluginBase):
                     {"key": "runner_python", "label": "跑流水线的解释器", "type": "text",
                      "defaultValue": current.runner_python, "span": "full",
                      "placeholder": "留空 = <app_root>/runtime/python"},
+                    {"key": "svc_python", "label": "Seed-VC 解释器", "type": "text",
+                     "defaultValue": current.svc_python, "span": "full", "placeholder": "留空自动探测"},
+                    {"key": "svc_repo", "label": "Seed-VC 仓库目录", "type": "text",
+                     "defaultValue": current.svc_repo, "span": "full", "placeholder": "留空自动探测"},
+                    {"key": "svc_cache_dir", "label": "Seed-VC 缓存目录", "type": "text",
+                     "defaultValue": current.svc_cache_dir, "span": "full", "placeholder": "留空自动探测 F 盘缓存"},
                 ],
             },
         ]
@@ -502,6 +645,9 @@ class NanamiCoverPlugin(PluginBase):
             "character_name": cfg.character_name,
             "app_root": cfg.app_root,
             "runner_python": cfg.runner_python,
+            **{key: getattr(cfg, key) for key in _SVC_KEYS},
+            "svc_ref_audio": _reference_value(cfg, _installed_root(cfg)),
+            "svc_ref_preset_dir": "",
             "uvr": cfg.uvr,
             "rvc": cfg.rvc,
             "deecho": cfg.deecho,
@@ -521,24 +667,20 @@ class NanamiCoverPlugin(PluginBase):
             "player_autoplay": cfg.player_autoplay,
             "dereverb_model": cfg.dereverb_model,
             "separator_model": cfg.separator_model,
+            "sep_overlap": str(cfg.sep_overlap),
+            "harmony_mode": cfg.harmony_mode,
             "timeout": cfg.timeout,
         }
 
     def _settings_save(self, values: Any) -> None:
-        if self._store is None:
+        if self._store is None or not isinstance(values, dict):
             return
 
         def _bool(key: str, default: bool) -> bool:
-            raw = values.get(key, default)
-            if isinstance(raw, str):
-                return raw.strip().lower() in ("1", "true", "yes", "on")
-            return bool(raw)
+            return _as_bool(values.get(key, default))
 
         def _num(key: str, default: float, lo: float, hi: float) -> float:
-            try:
-                return max(lo, min(hi, float(values.get(key, default))))
-            except (TypeError, ValueError):
-                return default
+            return svc.bounded_number(values.get(key), default, lo, hi)
 
         patch = {
             "character_name": str(values.get("character_name") or "").strip(),
@@ -563,16 +705,147 @@ class NanamiCoverPlugin(PluginBase):
             "player_autoplay": _bool("player_autoplay", True),
             "dereverb_model": str(values.get("dereverb_model") or "").strip(),
             "separator_model": str(values.get("separator_model") or "").strip(),
+            "sep_overlap": validate_overlap(values.get("sep_overlap")),
+            "harmony_mode": str(values.get("harmony_mode") or "keep").strip().lower(),
+            "conversion_engine": _conversion_engine(values.get("conversion_engine")),
+            "svc_ref_audio": str(values.get("svc_ref_audio") or "").strip(),
+            "svc_steps": int(_num("svc_steps", svc.DEFAULT_STEPS, 10, 50)),
+            "svc_cfg_rate": round(_num("svc_cfg_rate", svc.DEFAULT_CFG_RATE, 0.0, 1.5), 3),
+            "svc_f0_clean": _bool("svc_f0_clean", True),
+            "svc_mix_mode": "fixed_gain" if values.get("svc_mix_mode") == "fixed_gain" else "auto_loudness",
+            "karaoke_model": str(values.get("karaoke_model") or "").strip() or "duality_mix",
+            "svc_python": str(values.get("svc_python") or "").strip(),
+            "svc_repo": str(values.get("svc_repo") or "").strip(),
+            "svc_cache_dir": str(values.get("svc_cache_dir") or "").strip(),
             "timeout": round(_num("timeout", 900.0, 60.0, 7200.0), 1),
         }
-        self._store.save(patch)
-
-        # 缓存签名里带模型和贴合度，换了就得失效，否则会听到旧嗓子的成品
-        self._runner = CoverRunner(lambda: self._store.get())
+        source_keys = {"skip_uvr": "uvr", "skip_rvc": "rvc", "skip_deecho": "deecho"}
+        submitted = {key: value for key, value in patch.items() if source_keys.get(key, key) in values}
+        cfg = self._store.get()
+        if (not cfg.svc_ref_audio and submitted.get("svc_ref_audio") == _reference_value(cfg, _installed_root(cfg))):
+            submitted["svc_ref_audio"] = ""
+        if submitted:
+            self._store.save(submitted)
+        if self._runner is None:
+            self._runner = CoverRunner(self._store.get)
         self._apply_player_settings()      # 音量改了立刻生效，不用重开会话
-        logger.info("nanami_cover: 设置已更新（uvr=%s rvc=%s deecho=%s model=%s）",
-                    not patch["skip_uvr"], not patch["skip_rvc"], not patch["skip_deecho"],
-                    patch["rvc_model"])
+        self._refresh_schema()
+        logger.info("nanami_cover: 设置已更新")
+
+    def _svc_probe_config(self, values: Any) -> CoverSettings:
+        cfg = self._store.get() if self._store else CoverSettings()
+        return replace(cfg, **{
+            key: str(values.get(key) or "").strip()
+            for key in ("app_root", "svc_python", "svc_repo", "svc_cache_dir", "svc_ref_audio")
+            if isinstance(values, dict) and key in values
+        })
+
+    def _inspect_svc_setup(self, cfg: CoverSettings) -> dict[str, Any]:
+        root = _installed_root(cfg)
+        return svc_setup.inspect_setup(cfg, root, self._model_dirs(), model_state_fn=_model_state)
+
+    def _probe_svc(self, values: Any = None) -> dict[str, Any]:
+        cfg = self._svc_probe_config(values)
+        root = _installed_root(cfg)
+        setup = self._inspect_svc_setup(cfg)
+        result = setup["probe"]
+        return {"kind": "success" if result["ready"] else "error", "message": result["detail"],
+                "svc": result, "setup": setup, "ref_sources": svc.list_ref_source_dirs(root)}
+
+    def _svc_setup_status(self, values: Any = None) -> dict[str, Any]:
+        cfg = self._svc_probe_config(values)
+        root = _installed_root(cfg)
+        setup = self._inspect_svc_setup(cfg)
+        msg = "SVC 翻唱环境已全部就绪" if setup["overall_ready"] else (
+            f"尚缺 {setup['missing_count']} 项，可点击一键配置" if setup["missing_count"] else setup["probe"]["detail"]
+        )
+        return {"kind": "success" if setup["overall_ready"] else "info", "message": msg,
+                "svc": setup["probe"], "setup": setup, "ref_sources": svc.list_ref_source_dirs(root),
+                "downloads": downloads.snapshot()}
+
+    def _setup_svc_env(self, values: Any = None) -> dict[str, Any]:
+        picked = values if isinstance(values, dict) else {}
+        cfg = self._svc_probe_config(picked)
+        root = _installed_root(cfg)
+        target_dir = str(svc.rooted_path(cfg.model_dir or "data/models/uvr_models", root))
+        scope = str(picked.get("scope") or "all").strip().lower()
+        task_id = str(picked.get("task_id") or "").strip()
+
+        def save_ref(rel_path: str) -> None:
+            if self._store:
+                self._store.save({"svc_ref_audio": rel_path})
+            self._refresh_schema()
+
+        def on_runtime_ready() -> None:
+            if self._runner is not None:
+                self._runner.invalidate_cache()
+            self._refresh_schema()
+
+        result = svc_setup.start_setup(
+            cfg,
+            root,
+            [target_dir, *self._model_dirs()],
+            model_state_fn=_model_state,
+            start_sep_models_fn=lambda models: self._start_model_download(models, target_dir),
+            save_ref=save_ref,
+            on_runtime_ready=on_runtime_ready,
+            scope=scope,
+            task_id=task_id,
+        )
+        setup = self._inspect_svc_setup(self._store.get() if self._store else cfg)
+        result["setup"] = setup
+        result["svc"] = setup["probe"]
+        return result
+
+    def _build_svc_ref(self, values: Any = None) -> dict[str, Any]:
+        values = values if isinstance(values, dict) else {}
+        selected = str(values.get("ref_source") or values.get("svc_ref_preset_dir") or "").strip()
+        root = _installed_root(self._svc_probe_config(values))
+        try:
+            if not selected:
+                raise ValueError("请先选择参考干声来源")
+            custom_name = str(values.get("ref_name") or "").strip() or None
+            result = svc.build_reference_audio(
+                svc.rooted_path(selected, root), root / svc.REF_ROOT, name=custom_name,
+            )
+            ref_path = svc.display_path(result["path"], root)
+            if self._store and _as_bool(values.get("auto_select", True)):
+                self._store.save({"svc_ref_audio": ref_path})
+            self._refresh_schema()
+            duration = result["duration_s"]
+            return {"kind": "success", "message": f"参考干声已生成（{duration:.1f} 秒）",
+                    "ref_path": ref_path, "duration_s": duration}
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return {"kind": "error", "message": f"合成参考干声失败：{exc}", "ref_path": "", "duration_s": 0.0}
+
+    def _submit_cover(self, values: Any = None) -> dict[str, Any]:
+        values = values if isinstance(values, dict) else {}
+        cfg = self._store.get() if self._store else CoverSettings()
+        query = str(values.get("query") or "").strip()
+        source = str(values.get("source") or "").strip().lower()
+        if source not in ("local", "bilibili", "youtube"):
+            source = "local" if _looks_like_path(query) else cfg.source
+        accepted, note = self._submit(
+            query, source, pick_index=cfg.pick_index,
+            conversion_engine=str(values.get("conversion_engine") or "").strip(),
+            svc_ref_audio=str(values.get("svc_ref_audio") or "").strip() if "svc_ref_audio" in values else None,
+            pitch_mode=str(values.get("pitch_mode") or "").strip().lower(),
+            skip_rvc=_as_bool(values["skip_rvc"]) if values.get("skip_rvc") is not None else None,
+            bypass_cache=_as_bool(values.get("bypass_cache", False)),
+        )
+        return {"kind": "success" if accepted else "error", "message": note, "accepted": accepted,
+                "queue": self._queue.snapshot() if self._queue else {}}
+
+    def _cancel_cover(self, values: Any = None) -> dict[str, Any]:
+        item_id = str(values.get("item_id") or "") if isinstance(values, dict) else ""
+        ok = self._queue.cancel(item_id) if self._queue else False
+        return {"kind": "success" if ok else "info", "message": "已取消排队" if ok else "这首歌当前无法取消",
+                "cancelled": ok, "queue": self._queue.snapshot() if self._queue else {}}
+
+    def _skip_cover(self, _values: Any = None) -> dict[str, Any]:
+        ok = self._skip_song()
+        return {"kind": "success" if ok else "info", "message": "已切歌" if ok else "当前没有可切换的歌曲",
+                "skipped": ok}
 
     def _track(self, item_id: str, text: str) -> None:
         """吃日志：更新阶段，顺便把 B 站原标题抓下来（页面和台词都用它，比 BV 号好读）。"""
@@ -669,96 +942,177 @@ class NanamiCoverPlugin(PluginBase):
         threading.Thread(target=consume, name="nanami-cover-skip-watch", daemon=True).start()
         threading.Thread(target=tick, name="nanami-cover-progress", daemon=True).start()
 
-    def _download_selected_model(self, values: Any) -> dict[str, Any]:
-        """把当前选中的、本地还没有的模型下回来。"""
-        settings = self._store.get() if self._store else None
-        values = values if isinstance(values, dict) else {}
+    # ── 模型：状态 / 下载 / 刷新（设置页那两颗按钮的后端）────────────────
+    def _model_rows(self, values: Any = None) -> list[dict[str, Any]]:
+        """分离、去混响两个模型现在各是什么状态。
 
-        def _pick(key: str, fallback: str) -> str:
-            # 表单里明确写了（哪怕是空串）就以表单为准——空串表示"这项不选"
-            if key in values:
-                return str(values.get(key) or "").strip()
-            return str(fallback or "").strip()
-
-        separator = _pick("separator_model", getattr(settings, "separator_model", ""))
-        dereverb = _pick("dereverb_model", getattr(settings, "dereverb_model", ""))
-
+        页面文案、按钮动作、日志都读这一份，省得三处各判一次、判出三个结论。
+        `values` 是表单当前值（点按钮时宿主会把草稿传过来），没给就用已保存的设置。
+        """
+        cfg = self._store.get() if self._store else CoverSettings()
+        picked = values if isinstance(values, dict) else {}
         dirs = self._model_dirs()
-        existing = [folder for folder in dirs if Path(folder).is_dir()]
-        target_dir = existing[0] if existing else str(_app_root() / "data" / "models" / "uvr_models")
-        wanted: list[str] = []
-        for name in (separator, dereverb):
-            if not name:
+        rows: list[dict[str, Any]] = []
+        for label, key, fallback in (
+            ("分离模型", "separator_model", getattr(cfg, "separator_model", "")),
+            ("和声分离", "karaoke_model", cfg.karaoke_model),
+            ("去混响模型", "dereverb_model", getattr(cfg, "dereverb_model", "")),
+        ):
+            # 表单里明确写了（哪怕是空串）就以表单为准——空串表示"这项不选"
+            raw = picked[key] if key in picked else fallback
+            name = str(raw or "").strip()
+            row: dict[str, Any] = {"label": label, "key": key, "model": name, "state": "none"}
+            if key == "karaoke_model" and not name.lower().endswith(".ckpt"):
+                available = name in ("duality_mix", "duality_vocals") and _runner_module().duality_available(
+                    _installed_root(cfg),
+                )
+                row.update(builtin=True, state="ok" if available else "missing")
+                rows.append(row)
                 continue
-            if _model_exists(name, dirs):
-                continue
-            if name in wanted:
-                continue
-            wanted.append(name)
+            if name:
+                row.update(_model_state(name, dirs))
+                task = downloads.task(name)
+                if task is not None and task.running:
+                    row["state"] = "downloading"
+                    row["task"] = task
+                elif task is not None and task.status == "error":
+                    # 下载失败比"文件不在"更值得说，原因带在 error 里
+                    row["state"] = "failed"
+                    row["task"] = task
+            rows.append(row)
+        return rows
 
-        if not wanted:
-            return {"kind": "info", "message": "选中的模型本地都有了，不用下载。"}
-
-        started = self._start_model_download(wanted, target_dir)
-        if started:
-            return {
-                "kind": "success",
-                "message": "开始下载：" + "、".join(wanted) + "（进度看日志，装好后重开本页刷新 ⬇/✓）",
-            }
-        return {"kind": "info", "message": "这几个模型正在下载，等它下完就行：" + "、".join(wanted)}
-
-    def _start_model_download(self, models: list[str], target_dir: str) -> bool:
-        """起后台线程下载（同一个模型不会重复起）。"""
-        running = getattr(self, "_downloading", None)
-        if running is None:
-            running = set()
-            self._downloading = running
-        pending = [name for name in models if name not in running]
-        if not pending:
-            return False
-        for name in pending:
-            running.add(name)
-        python = self._runner_python()
-        script = Path(__file__).resolve().parent / "sep_runner.py"
-        if not script.is_file():
-            logger.warning("nanami_cover: 找不到 sep_runner.py，下载不了模型")
-            return False
-
-        def worker() -> None:
-            for name in pending:
-                try:
-                    logger.info("nanami_cover: 开始下载模型 %s → %s", name, target_dir)
-                    import subprocess as _sp
-
-                    done = _sp.run(
-                        [str(python), str(script), "--mode", "download",
-                         "--model", name, "--model-dir", str(target_dir)],
-                        cwd=str(_app_root()), capture_output=True, text=True,
-                        encoding="utf-8", errors="replace", timeout=3600,
-                    )
-                    tail = (done.stdout or "").strip().splitlines()[-1:] or [""]
-                    if done.returncode == 0:
-                        logger.info("nanami_cover: 模型下好了 %s %s", name, tail[0][:120])
-                    else:
-                        logger.warning("nanami_cover: 模型下载失败 %s（退出码 %s）%s",
-                                       name, done.returncode, (done.stderr or "")[-200:])
-                except Exception:  # noqa: BLE001
-                    logger.exception("nanami_cover: 下载模型 %s 时出错", name)
-                finally:
-                    running.discard(name)
-
-        threading.Thread(target=worker, name="nanami-cover-download", daemon=True).start()
-        return True
-
-    def _runner_python(self) -> str:
-        """用哪个解释器下载：和跑流水线的是同一个（要能 import audio_separator）。"""
+    def _model_status_text(self, values: Any = None) -> str:
+        """一行给人看的状态；重建页面时现算，所以永远是最新的。"""
         try:
-            python, _root = self._runner.resolve_runner()
-            if python:
-                return str(python)
+            rows = self._model_rows(values)
         except Exception:  # noqa: BLE001
-            logger.debug("nanami_cover: 解析流水线解释器失败", exc_info=True)
-        return sys.executable
+            logger.debug("nanami_cover: 读模型状态失败", exc_info=True)
+            rows = []
+        parts: list[str] = []
+        if not rows:
+            parts.append("模型状态读取失败")
+        for row in rows:
+            label = row["label"]
+            if not row.get("model"):
+                parts.append(f"{label}：没选")
+                continue
+            state = row.get("state")
+            if row.get("builtin"):
+                parts.append(f"{label}：Duality " + ("✓ 已就绪" if state == "ok" else "未就绪，使用完整人声"))
+            elif state == "ok":
+                size_text = _size_text(row.get("bytes"))
+                parts.append(f"{label} ✓ 已就绪（{size_text}）")
+            elif state == "downloading":
+                task = row.get("task")
+                parts.append(f"{label} ⬇ {downloads.describe(task) if task else '下载中'}")
+            elif state == "failed":
+                task = row.get("task")
+                parts.append(f"{label} ✗ {downloads.describe(task) if task else '下载失败'}")
+            elif state == "partial":
+                parts.append(f"{label} ⬇ {row.get('detail') or '上次没下完'}")
+            else:
+                parts.append(f"{label} ⬇ 本地没有")
+        shown = {row["model"] for row in rows if row.get("state") == "downloading"}
+        parts.extend(f"{item.model} ⬇ {downloads.describe(item)}"
+                     for item in downloads.tasks() if item.running and item.model not in shown)
+        cfg = self._svc_probe_config(values)
+        probe = svc.probe_svc_env(cfg, _installed_root(cfg))
+        parts.append(f"SVC：{probe['detail']}")
+        if probe["ref_ok"] and not probe["ready"]:
+            parts.append(f"参考音色：{Path(probe['ref_path']).stem}（{probe['ref_duration_s']:.1f} 秒）")
+        return " ｜ ".join(parts)
+
+    def _refresh_model_status(self, values: Any = None) -> dict[str, Any]:
+        """「刷新模型状态」：重扫目录 + 读下载进度。
+
+        以前只有重开插件（= 重启应用）才能看到 ⬇ 变 ✓，这按钮就是把那件事
+        挪到页面上：动作返回的页面本身也会重建，所以下拉里的记号一起刷新。
+        """
+        self._refresh_schema()
+        return {
+            "kind": "info" if downloads.running_models() else "success",
+            "message": self._model_status_text(values),
+            "downloads": downloads.snapshot(),
+        }
+
+    def _download_selected_model(self, values: Any) -> dict[str, Any]:
+        picked = values if isinstance(values, dict) else {}
+        explicit = str(picked.get("model") or "").strip()
+        if explicit and svc_setup.is_setup_task(explicit):
+            return self._setup_svc_env({**picked, "task_id": explicit})
+        if explicit and not downloads.safe_filename(explicit):
+            return {"kind": "error", "message": f"请输入可下载的模型文件名：{explicit}",
+                    "downloads": downloads.snapshot()}
+        cfg = self._store.get() if self._store else CoverSettings()
+        root = _installed_root(cfg)
+        target_dir = str(svc.rooted_path(cfg.model_dir or "data/models/uvr_models", root))
+        if explicit:
+            state = _model_state(explicit, [target_dir, *self._model_dirs()])
+            rows = [{"model": explicit, **state}]
+        else:
+            rows = self._model_rows(picked)
+
+        wanted: list[str] = []
+        busy: list[str] = []
+        running = set(downloads.running_models())
+        for row in rows:
+            name = str(row.get("model") or "")
+            if not name or row.get("builtin"):
+                continue
+            if not downloads.safe_filename(name):
+                return {"kind": "error", "message": f"请输入可下载的模型文件名：{name}",
+                        "downloads": downloads.snapshot()}
+            if name in running or row.get("state") == "downloading":
+                busy.append(name)
+                continue
+            if row.get("state") == "ok":
+                continue
+            if name not in wanted:
+                wanted.append(name)
+
+        started = self._start_model_download(wanted, target_dir) if wanted else []
+        if started:
+            return {"kind": "success", "message": f"已开始高速下载：{'、'.join(started)}",
+                    "started": started, "downloads": downloads.snapshot()}
+        busy = list(dict.fromkeys([*busy, *wanted]))
+        message = "正在下载：" + "、".join(busy) if busy else "选中的模型本地都有了，不用下载。"
+        return {"kind": "info", "message": message, "started": [], "downloads": downloads.snapshot()}
+
+    def _cancel_download(self, values: Any) -> dict[str, Any]:
+        picked = values if isinstance(values, dict) else {}
+        model = str(picked.get("model") or "").strip()
+        ok = downloads.cancel(model)
+        return {"kind": "success" if ok else "info",
+                "message": "已取消下载" if ok else "没有正在下载的匹配模型",
+                "cancelled": ok, "downloads": downloads.snapshot()}
+
+    def _clear_downloads(self, values: Any) -> dict[str, Any]:
+        downloads.clear_finished()
+        return {"kind": "success", "message": "已清除下载记录", "downloads": downloads.snapshot()}
+
+    def _start_model_download(self, models: list[str], target_dir: str) -> list[str]:
+        cfg = self._store.get() if self._store else CoverSettings()
+        root = _installed_root(cfg)
+        runner_cfg = replace(cfg, conversion_engine="svc", skip_uvr=False)
+        candidates = self._runner.candidates(runner_cfg) if self._runner else []
+        python, runner_root = candidates[0] if candidates else (Path(sys.executable), root)
+        for candidate, candidate_root in candidates:
+            if downloads.registry_paths(candidate, svc.python_environment(candidate, candidate_root)):
+                python, runner_root = candidate, candidate_root
+                break
+        script = Path(__file__).resolve().parent / "sep_runner.py"
+        env = svc.python_environment(python, runner_root)
+        return downloads.start(
+            models,
+            target_dir,
+            python=str(python),
+            script=str(script),
+            cwd=str(runner_root),
+            timeout=3600.0,
+            env=env,
+            fallback_env=lambda: svc.cache_environment(svc.resolve_svc_cache(cfg.svc_cache_dir, root)),
+        )
 
     def _model_dirs(self) -> list[str]:
         """模型实际会在哪些目录：设置里的 model_dir、流水线那套安装、本插件安装。
@@ -788,7 +1142,8 @@ class NanamiCoverPlugin(PluginBase):
                 roots.append(str(Path(root) / "data" / "models" / "uvr_deecho"))
         except Exception:  # noqa: BLE001
             logger.debug("nanami_cover: 罗列候选安装失败", exc_info=True)
-        roots.append(str(_app_root() / "data" / "models" / "uvr_models"))
+        root = _installed_root(settings)
+        roots.extend((str(root / "data/models/uvr_models"), str(root / "tmp/svc_test/cache/uvr_models")))
         seen: list[str] = []
         for item in roots:
             if item not in seen:
@@ -840,7 +1195,7 @@ def _installed_root(cfg: object) -> Path:
     """模型目录相对谁：优先 settings 里的 app_root，留空就用插件所在安装。"""
     raw = str(getattr(cfg, "app_root", "") or "").strip()
     if raw:
-        path = Path(raw).expanduser()
+        path = svc.rooted_path(raw, svc.INSTALL_ROOT)
         if path.is_dir():
             return path
     return _app_root()
@@ -856,6 +1211,17 @@ def _display_path(path: Path, root: Path) -> str:
         return resolved.relative_to(root.resolve()).as_posix()
     except (ValueError, OSError):
         return resolved.as_posix()
+
+
+def _reference_value(cfg: CoverSettings, root: Path) -> str:
+    ref = svc.default_ref_audio(root) if not cfg.svc_ref_audio else None
+    return cfg.svc_ref_audio or (svc.display_path(ref, root) if ref else "")
+
+
+def _as_bool(value: object) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
 
 
 def _model_choices(root: Path, current: str, suffix: str) -> list[dict[str, str]]:
@@ -1009,7 +1375,7 @@ def _separator_options(root, current: str) -> list[dict[str, str]]:
 
         module = _runner_module()
         module.MODEL_DIR_HINTS = _model_dir_hints()
-        return module.separator_model_choices(root, current)
+        return module.separator_model_choices(root, current, progress=downloads.progress_map())
     except Exception:  # noqa: BLE001
         return [{"value": "vocals_mel_band_roformer.ckpt",
                  "label": "MelBand Roformer · 最干净 · 慢"}]
@@ -1018,16 +1384,66 @@ def _separator_options(root, current: str) -> list[dict[str, str]]:
 _SETTINGS_HINT: Any = None
 _MODEL_DIRS_HINT: list[str] = []
 
+# 模型名的写法多种多样（带/不带后缀），两种都要认
+_MODEL_SUFFIXES = ("", ".pth", ".ckpt", ".onnx", ".yaml", ".pt")
 
-def _model_exists(name: str, dirs: list[str]) -> bool:
-    """模型在不在（名字可能是文件名，也可能是 .pth/.ckpt/.onnx/.yaml 省略了后缀）。"""
-    suffixes = ("", ".pth", ".ckpt", ".onnx", ".yaml", ".pt")
+
+def _model_file(name: str, dirs: list[str]) -> Path | None:
+    """模型文件到底在哪儿（名字可能是文件名，也可能省略了 .pth/.ckpt/.onnx/.yaml 后缀）。"""
     for folder in dirs:
         base = Path(folder)
-        for suffix in suffixes:
-            if (base / f"{name}{suffix}").is_file():
-                return True
-    return False
+        for suffix in _MODEL_SUFFIXES:
+            candidate = base / f"{name}{suffix}"
+            try:
+                if candidate.is_file():
+                    return candidate
+            except OSError:
+                continue
+    return None
+
+
+def _file_bytes(path: Path | str | None) -> int:
+    """文件多少字节（给状态文案用；读不到就当 0）。"""
+    if not path:
+        return 0
+    try:
+        return int(Path(path).stat().st_size)
+    except OSError:
+        return 0
+
+
+def _size_text(size: Any) -> str:
+    """多少字节写成人话（1 MB 以下改用 KB / B："0 MB"读起来像根本没下）。"""
+    try:
+        total = max(0, int(size or 0))
+    except (TypeError, ValueError):
+        return "大小未知"
+    if total >= 1048576:
+        return f"{total / 1048576:.0f} MB"
+    if total >= 1024:
+        return f"{total / 1024:.0f} KB"
+    return f"{total} B"
+
+
+def _model_state(name: str, dirs: list[str]) -> dict[str, Any]:
+    """Check that the model and its sidecars are usable in the same directory."""
+    result: dict[str, Any] = {"state": "missing", "path": "", "bytes": 0}
+    if not downloads.safe_filename(name):
+        return result
+    for directory in dict.fromkeys(dirs):
+        folder = Path(directory)
+        found = _model_file(name, [directory])
+        if found is not None:
+            size = _file_bytes(found)
+            files = downloads.resolve_model_files(found.name, folder)
+            if downloads.usable_file(found) and all(downloads.usable_file(folder / file) for file, _ in files):
+                return {"state": "ok", "path": str(found), "bytes": size}
+            result = {"state": "partial", "path": str(found), "bytes": size, "detail": "模型文件不完整"}
+        elif result["state"] == "missing" and (
+            downloads.has_partial_marker(folder, name) or (folder / f"{name}.part").is_file()
+        ):
+            result = {"state": "partial", "path": "", "bytes": 0, "detail": "上次没下完"}
+    return result
 
 
 def _model_dir_hints() -> list[str]:
@@ -1051,14 +1467,30 @@ def _dereverb_options(root, current: str) -> list[dict[str, str]]:
     try:
         module = _runner_module()
         module.MODEL_DIR_HINTS = _model_dir_hints()
-        return module.dereverb_model_choices(root, current)
+        return module.dereverb_model_choices(root, current, progress=downloads.progress_map())
     except Exception:  # noqa: BLE001
         return [{"value": "dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt",
                  "label": "Roformer 温和 · 最自然 · 慢"}]
 
 
+def _karaoke_options(root, current: str) -> list[dict[str, str]]:
+    module = _runner_module()
+    module.MODEL_DIR_HINTS = _model_dir_hints()
+    return module.karaoke_model_choices(root, current, progress=downloads.progress_map())
+
+
 def _profile(settings, source: str, skip_rvc: bool, pitch_mode: str = "") -> str:
     """参数签名：任何会影响"听感"的设置变一下，缓存就换一份新的。"""
+    root = _installed_root(settings)
+    reference = _reference_value(settings, root)
+    ref_version = ""
+    if reference and settings.conversion_engine == "svc" and not skip_rvc:
+        try:
+            path = svc.rooted_path(reference, root)
+            stat = path.stat()
+            ref_version = f"{path}:{stat.st_size}:{stat.st_mtime_ns}"
+        except OSError:
+            pass
     return "|".join([
         str(settings.rvc_model),
         str(settings.rvc_index),
@@ -1066,9 +1498,20 @@ def _profile(settings, source: str, skip_rvc: bool, pitch_mode: str = "") -> str
         f"gain={settings.vocal_gain}",
         f"deecho={not settings.skip_deecho}:{settings.dereverb_model}",
         f"sep={settings.separator_model}",
+        f"sep_overlap={settings.sep_overlap}",
+        f"harmony={settings.harmony_mode}",
+        f"karaoke_model={settings.karaoke_model}",
+        f"conversion_engine={settings.conversion_engine}",
+        f"svc_ref_audio={reference}:{ref_version}",
+        f"svc_steps={settings.svc_steps}",
+        f"svc_cfg_rate={settings.svc_cfg_rate}",
+        f"svc_f0_clean={settings.svc_f0_clean}",
+        f"svc_mix_mode={settings.svc_mix_mode}",
+        f"uvr={not settings.skip_uvr}",
         f"rvc={not skip_rvc}",
         f"source={source}",
-        f"pitch={pitch_mode or settings.pitch_mode}:{settings.pitch_target_hz:g}:{settings.pitch_max_shift}",
+        f"pitch={pitch_mode or settings.pitch_mode}:{settings.pitch_target_hz:g}:{settings.pitch_max_shift}"
+        f":{settings.pitch_max_down}:{settings.pitch_max_up}",
     ])
 
 
@@ -1191,7 +1634,10 @@ def _write_runtime_hint(code_dir: Path) -> None:
     写失败就算了：页面会退回"靠 cookie"那条路，实在不行还能在聊天里说「切歌」。
     """
     token = _bridge_token()
-    payload = {"skipRoute": SKIP_ROUTE, "token": token}
+    ui_route = f"/api/plugins/{PLUGIN_ID}/ui"
+    payload = {"skipRoute": SKIP_ROUTE, "uiRoute": ui_route,
+               "actionBase": f"{ui_route}/cover_settings/actions",
+               "configRoute": f"{ui_route}/cover_settings/config", "token": token}
     try:
         target = Path(code_dir) / "web" / "runtime.json"
         target.parent.mkdir(parents=True, exist_ok=True)

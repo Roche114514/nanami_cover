@@ -1,0 +1,1583 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>唱歌与 SVC 设置</title>
+<style>
+  :root {
+    --bg: #121018;
+    --panel: rgba(29, 25, 38, .92);
+    --panel-2: #252033;
+    --panel-3: #2e2740;
+    --line: rgba(255, 255, 255, .085);
+    --text: #f3effa;
+    --muted: #9f97b4;
+    --pink: #ff8fb1;
+    --pink-soft: #ffc0d3;
+    --violet: #b695ff;
+    --amber: #f3be72;
+    --green: #79dba4;
+    --red: #f28b8b;
+    --radius: 16px;
+    --shadow: 0 14px 36px rgba(0, 0, 0, .3);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background:
+      radial-gradient(960px 440px at 14% -10%, rgba(182, 149, 255, .18) 0%, transparent 62%),
+      radial-gradient(760px 380px at 90% -8%, rgba(255, 143, 177, .14) 0%, transparent 58%),
+      var(--bg);
+    color: var(--text);
+    font: 14px/1.6 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    padding: 0 0 40px;
+  }
+
+  header.topbar {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 13px 22px;
+    background: rgba(18, 16, 24, .90);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--line);
+  }
+  header.topbar .titles { min-width: 0; }
+  header.topbar h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: .4px; }
+  header.topbar .sub { color: var(--muted); font-size: 11px; margin-top: 2px; }
+  header.topbar .state {
+    margin-left: auto;
+    font-size: 11px;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: #5b5370; flex: 0 0 auto; }
+  .dot.on { background: var(--green); box-shadow: 0 0 8px rgba(121, 219, 164, .8); }
+  .dot.warn { background: var(--amber); }
+
+  .shell { max-width: 900px; margin: 0 auto; padding: 16px 16px 0; }
+
+  /* 顶部快捷分组导航 */
+  nav.tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 14px;
+  }
+  nav.tabs button {
+    border: 1px solid var(--line);
+    background: var(--panel);
+    color: var(--muted);
+    border-radius: 999px;
+    padding: 5px 13px;
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+    transition: border-color .15s, color .15s, background .15s;
+  }
+  nav.tabs button:hover { border-color: rgba(255, 143, 177, .45); color: var(--text); }
+  nav.tabs button.active {
+    color: var(--text);
+    border-color: rgba(255, 143, 177, .55);
+    background: linear-gradient(140deg, rgba(255, 143, 177, .22), rgba(182, 149, 255, .20));
+    font-weight: 600;
+  }
+
+  .btn {
+    border: 1px solid var(--line);
+    background: var(--panel-2);
+    color: var(--text);
+    border-radius: 10px;
+    padding: 7px 14px;
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+    transition: border-color .15s, opacity .15s, transform .05s;
+    white-space: nowrap;
+  }
+  .btn:hover:not(:disabled) { border-color: var(--pink); }
+  .btn:active:not(:disabled) { transform: translateY(1px); }
+  .btn:disabled { opacity: .45; cursor: default; }
+  .btn.primary {
+    background: linear-gradient(140deg, #ff7ea6 0%, #c77dff 100%);
+    color: #160f1d;
+    font-weight: 700;
+    border-color: transparent;
+  }
+  .btn.primary:hover:not(:disabled) { filter: brightness(1.06); border-color: transparent; }
+  .btn.soft {
+    background: linear-gradient(160deg, #3a2c4a 0%, #292235 100%);
+    border-color: rgba(255, 143, 177, .42);
+  }
+  .btn.ghost { background: transparent; }
+  .btn.busy { opacity: .7; cursor: progress; }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 16px 18px;
+    margin-bottom: 12px;
+    box-shadow: var(--shadow);
+  }
+  .card[hidden] { display: none; }
+  .card-head { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
+  .card h2 {
+    font-size: 13px;
+    font-weight: 700;
+    margin: 0;
+    color: var(--pink-soft);
+    letter-spacing: .5px;
+  }
+  .card > .desc { color: var(--muted); font-size: 12px; margin: 2px 0 12px; }
+
+  /* 状态摘要徽章 */
+  .status-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px;
+  }
+  .pill {
+    font-size: 12px;
+    padding: 4px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: var(--panel-2);
+    color: var(--text);
+  }
+  .pill.ok { border-color: rgba(121, 219, 164, .38); background: rgba(121, 219, 164, .10); color: var(--green); }
+  .pill.warn { border-color: rgba(243, 190, 114, .4); background: rgba(243, 190, 114, .10); color: var(--amber); }
+  .pill.bad { border-color: rgba(242, 139, 139, .45); background: rgba(242, 139, 139, .10); color: var(--red); }
+
+  .probe-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 8px;
+    margin-top: 12px;
+  }
+  .probe-item {
+    background: rgba(255, 255, 255, .03);
+    border: 1px solid var(--line);
+    border-radius: 11px;
+    padding: 8px 11px;
+  }
+  .probe-item .k { font-size: 11px; color: var(--muted); }
+  .probe-item .v { font-size: 12px; font-weight: 600; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .probe-item .v.ok { color: var(--green); }
+  .probe-item .v.bad { color: var(--amber); }
+  .probe-item .v.err { color: var(--red); }
+
+  .setup-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    margin-top: 12px;
+    padding: 13px 15px;
+    border-radius: 13px;
+    border: 1px solid rgba(255, 143, 177, .35);
+    background: linear-gradient(135deg, rgba(255, 143, 177, .12), rgba(182, 149, 255, .10));
+  }
+  .setup-banner.ready {
+    border-color: rgba(121, 219, 164, .38);
+    background: linear-gradient(135deg, rgba(121, 219, 164, .11), rgba(182, 149, 255, .07));
+  }
+  .setup-banner .sb-main { flex: 1 1 280px; min-width: 0; }
+  .setup-banner .sb-title { font-size: 13px; font-weight: 700; color: var(--text); }
+  .setup-banner .sb-desc { font-size: 11px; color: var(--muted); margin-top: 3px; line-height: 1.5; }
+  .setup-banner .sb-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+  /* 引擎双卡切换器 */
+  .engine-cards {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    margin: 4px 0 6px;
+  }
+  @media (max-width: 560px) {
+    .engine-cards { grid-template-columns: 1fr; }
+  }
+  .engine-card {
+    text-align: left;
+    border: 1px solid var(--line);
+    background: var(--panel-2);
+    border-radius: 12px;
+    padding: 11px 13px;
+    cursor: pointer;
+    color: var(--text);
+    transition: border-color .15s, background .15s;
+  }
+  .engine-card:hover { border-color: rgba(255, 143, 177, .45); }
+  .engine-card.active {
+    border-color: rgba(255, 143, 177, .65);
+    background: linear-gradient(145deg, rgba(255, 143, 177, .16), rgba(182, 149, 255, .14));
+  }
+  .engine-card .ec-title { font-size: 13px; font-weight: 700; display: flex; align-items: center; gap: 7px; }
+  .engine-card .ec-tag {
+    font-size: 10px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: rgba(121, 219, 164, .16);
+    color: var(--green);
+    border: 1px solid rgba(121, 219, 164, .35);
+  }
+  .engine-card .ec-desc { font-size: 11px; color: var(--muted); margin-top: 4px; line-height: 1.5; }
+
+  .row {
+    display: grid;
+    grid-template-columns: 230px minmax(0, 1fr);
+    gap: 10px 16px;
+    align-items: center;
+    padding: 8px 0;
+    border-top: 1px solid rgba(255, 255, 255, .05);
+  }
+  @media (max-width: 640px) {
+    .row { grid-template-columns: 1fr; gap: 6px; }
+  }
+  .row:first-of-type { border-top: 0; }
+  .row.full { grid-template-columns: 1fr; }
+  .row[hidden] { display: none; }
+  .row .label { font-size: 13px; font-weight: 500; }
+  .row .hint { color: var(--muted); font-size: 11px; line-height: 1.5; margin-top: 2px; }
+
+  input[type="text"], input[type="number"], select, textarea {
+    width: 100%;
+    background: var(--panel-2);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    color: var(--text);
+    padding: 8px 11px;
+    font: inherit;
+    font-size: 13px;
+  }
+  input:focus, select:focus, textarea:focus { outline: none; border-color: var(--pink); }
+  textarea { min-height: 68px; resize: vertical; }
+  select { cursor: pointer; }
+
+  .range-wrap {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 86px;
+    gap: 10px;
+    align-items: center;
+  }
+  input[type="range"] { width: 100%; accent-color: var(--pink); cursor: pointer; }
+
+  .switch { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+  .switch input { display: none; }
+  .switch i {
+    width: 38px;
+    height: 20px;
+    border-radius: 999px;
+    background: var(--panel-2);
+    border: 1px solid var(--line);
+    position: relative;
+    transition: background .15s, border-color .15s;
+    flex: 0 0 auto;
+  }
+  .switch i::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--muted);
+    transition: left .15s, background .15s;
+  }
+  .switch input:checked + i { background: rgba(255, 143, 177, .26); border-color: rgba(255, 143, 177, .55); }
+  .switch input:checked + i::after { left: 19px; background: var(--pink); }
+  .switch span { font-size: 12px; color: var(--muted); }
+
+  .card-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+  }
+  .card-actions .tip { color: var(--muted); font-size: 11px; }
+
+  .ref-builder {
+    margin-top: 12px;
+    padding: 12px 13px;
+    border-radius: 12px;
+    border: 1px dashed rgba(182, 149, 255, .36);
+    background: rgba(182, 149, 255, .06);
+  }
+  .ref-builder[hidden] { display: none; }
+  .ref-builder .rb-title { font-size: 12px; font-weight: 700; color: #d9c8ff; margin-bottom: 6px; }
+  .ref-builder .rb-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 160px auto;
+    gap: 8px;
+    align-items: center;
+  }
+  @media (max-width: 640px) {
+    .ref-builder .rb-row { grid-template-columns: 1fr; }
+  }
+  .ref-builder .rb-tip { font-size: 11px; color: var(--muted); margin-top: 6px; }
+
+  #toast {
+    position: fixed;
+    left: 50%;
+    bottom: 20px;
+    transform: translateX(-50%) translateY(10px);
+    max-width: min(640px, 88vw);
+    background: var(--panel-3);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 9px 16px;
+    font-size: 13px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, .48);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .18s, transform .18s;
+    z-index: 20;
+  }
+  #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  #toast.ok { border-color: rgba(121, 219, 164, .45); }
+  #toast.bad { border-color: rgba(242, 139, 139, .5); color: var(--red); }
+
+  .loading { color: var(--muted); font-size: 13px; padding: 24px 4px; }
+
+  /* 实时下载中心卡片 */
+  .dl-tray {
+    background: linear-gradient(155deg, rgba(40, 31, 58, .96) 0%, rgba(25, 21, 35, .96) 75%);
+    border: 1px solid rgba(255, 143, 177, .34);
+    border-radius: var(--radius);
+    padding: 14px 18px;
+    margin-bottom: 12px;
+    box-shadow: var(--shadow);
+  }
+  .dl-tray[hidden] { display: none; }
+  .dl-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .dl-head h2 {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--pink-soft);
+    letter-spacing: .4px;
+  }
+  .dl-head .dl-badge {
+    font-size: 11px;
+    padding: 1px 8px;
+    border-radius: 999px;
+    background: rgba(255, 143, 177, .16);
+    border: 1px solid rgba(255, 143, 177, .38);
+    color: var(--pink-soft);
+    font-variant-numeric: tabular-nums;
+  }
+  .dl-head .spacer { flex: 1 1 auto; }
+  .dl-list { display: flex; flex-direction: column; gap: 10px; }
+  .dl-item {
+    background: rgba(255, 255, 255, .035);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 11px 13px;
+  }
+  .dl-item.running { border-color: rgba(255, 143, 177, .32); }
+  .dl-item.done { border-color: rgba(121, 219, 164, .32); }
+  .dl-item.error { border-color: rgba(242, 139, 139, .38); }
+  .dl-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 8px;
+  }
+  .dl-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    word-break: break-all;
+  }
+  .dl-tag {
+    font-size: 10px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: var(--panel-2);
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .dl-tag.mirror { color: #d8c7ff; border-color: rgba(182, 149, 255, .38); background: rgba(182, 149, 255, .12); }
+  .dl-tag.ok { color: var(--green); border-color: rgba(121, 219, 164, .38); background: rgba(121, 219, 164, .10); }
+  .dl-tag.bad { color: var(--red); border-color: rgba(242, 139, 139, .42); background: rgba(242, 139, 139, .10); }
+  .dl-tag.warn { color: var(--amber); border-color: rgba(243, 190, 114, .42); background: rgba(243, 190, 114, .10); }
+  .dl-actions { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; }
+  .btn.mini { padding: 3px 10px; font-size: 11px; border-radius: 8px; }
+  .btn.danger:hover:not(:disabled) { border-color: var(--red); color: var(--red); }
+
+  .dl-bar {
+    height: 8px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, .08);
+    overflow: hidden;
+    margin: 9px 0 7px;
+  }
+  .dl-bar > i {
+    display: block;
+    height: 100%;
+    width: 0;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--pink) 0%, var(--violet) 100%);
+    transition: width .22s ease;
+    position: relative;
+  }
+  .dl-item.running .dl-bar > i::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(110deg, transparent 20%, rgba(255, 255, 255, .38) 50%, transparent 80%);
+    animation: dlShimmer 1.3s linear infinite;
+  }
+  .dl-item.done .dl-bar > i { background: linear-gradient(90deg, #5ec98f 0%, var(--green) 100%); }
+  .dl-item.error .dl-bar > i { background: var(--red); }
+  @keyframes dlShimmer {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(100%); }
+  }
+  .dl-meta {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px 12px;
+    font-size: 11px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .dl-meta .speed { color: var(--pink-soft); font-weight: 600; }
+  .dl-meta .err { color: var(--red); }
+
+  /* 模型下拉行内一键下载 */
+  .model-select-wrap {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px;
+    align-items: center;
+  }
+  @media (max-width: 560px) {
+    .model-select-wrap { grid-template-columns: 1fr; }
+  }
+  .inline-dl-btn {
+    padding: 7px 12px;
+    font-size: 12px;
+    min-width: 96px;
+    text-align: center;
+  }
+  .inline-dl-btn.ready {
+    color: var(--green);
+    border-color: rgba(121, 219, 164, .32);
+    background: rgba(121, 219, 164, .08);
+    cursor: default;
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="titles">
+    <h1>唱歌与 SVC 设置</h1>
+    <div class="sub">默认零样本 SVC（选 6-12 秒参考干声即可开唱），也支持随时切换 RVC；修改后点右侧保存（Ctrl+S）。</div>
+  </div>
+  <span class="state"><span class="dot" id="lamp"></span><span id="state-text">载入中…</span></span>
+  <button id="save" class="btn primary" disabled>保存设置</button>
+</header>
+
+<main class="shell">
+  <nav class="tabs" id="tabs">
+    <button type="button" data-tab="all" class="active">全部设置</button>
+    <button type="button" data-tab="engine">换声引擎与音色</button>
+    <button type="button" data-tab="stage">纯净干音与分离</button>
+    <button type="button" data-tab="voice">音高与混音</button>
+    <button type="button" data-tab="delivery">音源与交付</button>
+    <button type="button" data-tab="runtime">运行环境</button>
+  </nav>
+  <section class="dl-tray" id="download-tray" hidden>
+    <div class="dl-head">
+      <h2>模型下载队列</h2>
+      <span class="dl-badge" id="dl-active-badge">0 进行中</span>
+      <span class="spacer"></span>
+      <button type="button" class="btn ghost mini" id="btn-clear-dl" style="display:none">清除已完成</button>
+    </div>
+    <div class="dl-list" id="dl-list"></div>
+  </section>
+  <div id="shell">
+    <p class="loading" id="loading">正在读取设置…</p>
+  </div>
+</main>
+
+<div id="toast"></div>
+
+<script>
+"use strict";
+
+const PLUGIN = "community.nanami.cover";
+const PAGE = "cover_settings";
+
+const SLIDER_KEYS = new Set(["svc_steps", "svc_cfg_rate", "vocal_gain", "rvc_index_rate", "player_volume"]);
+const MODEL_SELECT_KEYS = new Set(["separator_model", "karaoke_model", "dereverb_model"]);
+const DOWNLOADS_URL = "./downloads.json";
+const TAB_GROUPS = {
+  all: null,
+  engine: new Set(["models", "engine", "model"]),
+  stage: new Set(["models", "stage"]),
+  voice: new Set(["voice"]),
+  delivery: new Set(["source", "delivery"]),
+  runtime: new Set(["runtime"]),
+};
+
+const ACTION_LABEL = {
+  download_model: "下载选中的模型",
+  cancel_download: "取消下载",
+  clear_downloads: "清除已完成",
+  refresh_models: "刷新模型状态",
+  probe_svc: "自检 SVC 环境",
+  svc_setup_status: "检查一键配置状态",
+  setup_svc_env: "一键配置 SVC 环境",
+  build_svc_ref: "一键合成参考干声",
+};
+
+const state = {
+  schema: [],
+  draft: {},
+  saved: {},
+  token: "",
+  busy: "",
+  timer: 0,
+  dlTimer: 0,
+  signature: "",
+  activeTab: "all",
+  probe: null,
+  setup: null,
+  refSources: [],
+  refSourceDir: "",
+  customRefName: "",
+  downloads: { updated_at: 0, active_count: 0, tasks: [] },
+  prevRunning: new Set(),
+};
+
+const el = (id) => document.getElementById(id);
+
+function tokenFromUrl() {
+  const params = new URLSearchParams(window.location.search);
+  return params.get("shinsekai_bridge_token") || params.get("token") || params.get("bridge_token") || "";
+}
+
+async function loadRuntime() {
+  state.token = tokenFromUrl();
+  if (state.token) return;
+  try {
+    const response = await fetch("./runtime.json?_=" + Date.now(), { cache: "no-store" });
+    if (response.ok) {
+      const data = await response.json();
+      state.token = String(data.token || "");
+    }
+  } catch (error) {
+    // 退回 cookie
+  }
+}
+
+function withToken(url) {
+  if (!state.token) return url;
+  return url + (url.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(state.token);
+}
+
+async function apiGet() {
+  const response = await fetch(withToken("/api/plugins/" + encodeURIComponent(PLUGIN) + "/ui?_=" + Date.now()), {
+    credentials: "same-origin",
+    cache: "no-store",
+  });
+  if (!response.ok) throw new Error("HTTP " + response.status);
+  return response.json();
+}
+
+async function apiPost(path, body) {
+  const url = withToken("/api/plugins/" + encodeURIComponent(PLUGIN) + "/ui/" + encodeURIComponent(PAGE) + path);
+  const response = await fetch(url, {
+    method: "POST",
+    credentials: "same-origin",
+    cache: "no-store",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body || {}),
+  });
+  let data = null;
+  try { data = await response.json(); } catch (error) { data = null; }
+  if (!response.ok) {
+    throw new Error((data && data.message) || ("HTTP " + response.status));
+  }
+  return data || {};
+}
+
+function findPage(detail) {
+  const pages = (detail && detail.pages) || [];
+  return pages.find((one) => one.id === PAGE) || pages.find((one) => one.schema) || null;
+}
+
+function setLamp(kind, text) {
+  const lamp = el("lamp");
+  lamp.className = "dot" + (kind === "on" ? " on" : kind === "warn" ? " warn" : "");
+  el("state-text").textContent = text;
+}
+
+function toast(message, kind) {
+  const box = el("toast");
+  box.textContent = message;
+  box.className = "show" + (kind ? " " + kind : "");
+  window.clearTimeout(toast.timer);
+  toast.timer = window.setTimeout(() => { box.className = ""; }, 5000);
+}
+
+function dirty() {
+  return JSON.stringify(state.draft) !== JSON.stringify(state.saved);
+}
+
+function refreshSaveState() {
+  el("save").disabled = state.busy !== "" || !dirty();
+  if (state.busy) {
+    setLamp("warn", state.busy);
+    return;
+  }
+  if (!state.schema.length) {
+    setLamp("", "没读到设置");
+    return;
+  }
+  setLamp(dirty() ? "warn" : "on", dirty() ? "有未保存的修改" : "已同步");
+}
+
+function sameValue(a, b) {
+  if (typeof b === "boolean") return Boolean(a) === b;
+  return String(a == null ? "" : a) === String(b == null ? "" : b);
+}
+
+function isVisible(field) {
+  const when = field.visibleWhen;
+  if (!when || typeof when !== "object") return true;
+  return Object.keys(when).every((key) => sameValue(state.draft[key], when[key]));
+}
+
+function fieldValue(field) {
+  if (Object.prototype.hasOwnProperty.call(state.draft, field.key)) {
+    return state.draft[field.key];
+  }
+  return field.defaultValue;
+}
+
+function onFieldChange(key, value) {
+  state.draft[key] = value;
+  applyVisibility();
+  refreshSaveState();
+}
+
+function buildEngineCards(field) {
+  const wrap = document.createElement("div");
+  wrap.className = "engine-cards";
+  const current = String(fieldValue(field) || "svc");
+  const defs = [
+    {
+      value: "svc",
+      title: "Zero-Shot SVC（Seed-VC）",
+      tag: "免训练推荐",
+      desc: "只需 6-12 秒干净参考干声即可翻唱，零训练上手即用，自动 F0 抗和声净化与响度匹配。",
+    },
+    {
+      value: "rvc",
+      title: "传统 RVC 模型",
+      tag: "本地 .pth",
+      desc: "使用已训练好的 .pth / .index 模型换声，适合已有专属精训模型的角色。",
+    },
+  ];
+  defs.forEach((item) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "engine-card" + (current === item.value ? " active" : "");
+    btn.dataset.engineOpt = item.value;
+    btn.innerHTML =
+      '<div class="ec-title"><span>' + item.title + '</span><span class="ec-tag">' + item.tag + '</span></div>'
+      + '<div class="ec-desc">' + item.desc + "</div>";
+    btn.addEventListener("click", () => {
+      wrap.querySelectorAll(".engine-card").forEach((n) => n.classList.toggle("active", n === btn));
+      onFieldChange(field.key, item.value);
+    });
+    wrap.append(btn);
+  });
+  return wrap;
+}
+
+function buildControl(field) {
+  const value = fieldValue(field);
+  if (field.key === "conversion_engine") {
+    return buildEngineCards(field);
+  }
+  if (field.type === "checkbox") {
+    const label = document.createElement("label");
+    label.className = "switch";
+    const control = document.createElement("input");
+    control.type = "checkbox";
+    control.checked = Boolean(value);
+    const knob = document.createElement("i");
+    const text = document.createElement("span");
+    text.textContent = control.checked ? "开" : "关";
+    control.addEventListener("change", () => {
+      text.textContent = control.checked ? "开" : "关";
+      onFieldChange(field.key, control.checked);
+    });
+    label.append(control, knob, text);
+    return label;
+  }
+  if (field.type === "select") {
+    const control = document.createElement("select");
+    (field.options || []).forEach((option) => {
+      const node = document.createElement("option");
+      node.value = String(option.value == null ? "" : option.value);
+      node.textContent = String(option.label || option.value || "");
+      control.append(node);
+    });
+    control.value = value == null ? "" : String(value);
+    control.addEventListener("change", () => {
+      onFieldChange(field.key, control.value);
+      if (MODEL_SELECT_KEYS.has(field.key)) syncInlineDownloadButtons();
+    });
+    if (MODEL_SELECT_KEYS.has(field.key)) {
+      const wrap = document.createElement("div");
+      wrap.className = "model-select-wrap";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn soft inline-dl-btn";
+      btn.dataset.inlineDlKey = field.key;
+      btn.addEventListener("click", () => {
+        const model = String(control.value || "").trim();
+        if (!model || !isDownloadableModel(model)) return;
+        const active = findDownloadTask(model);
+        if (active && active.status === "running") {
+          triggerDownloadAction("cancel_download", { model }, btn);
+        } else {
+          triggerDownloadAction("download_model", { model }, btn);
+        }
+      });
+      wrap.append(control, btn);
+      return wrap;
+    }
+    return control;
+  }
+  if (field.type === "number" || field.type === "integer") {
+    const num = document.createElement("input");
+    num.type = "number";
+    if (field.min !== undefined && field.min !== null) num.min = String(field.min);
+    if (field.max !== undefined && field.max !== null) num.max = String(field.max);
+    num.step = String(field.type === "integer" ? (field.step || 1) : (field.step || "any"));
+    num.value = value == null ? "" : String(value);
+    const commit = (raw) => {
+      const text = String(raw).trim();
+      if (text === "") {
+        onFieldChange(field.key, 0);
+        return;
+      }
+      const parsed = field.type === "integer" ? parseInt(text, 10) : Number(text);
+      onFieldChange(field.key, Number.isNaN(parsed) ? 0 : parsed);
+    };
+    if (SLIDER_KEYS.has(field.key) && field.min != null && field.max != null) {
+      const box = document.createElement("div");
+      box.className = "range-wrap";
+      const slider = document.createElement("input");
+      slider.type = "range";
+      slider.min = String(field.min);
+      slider.max = String(field.max);
+      slider.step = String(field.step || (field.type === "integer" ? 1 : 0.05));
+      slider.value = num.value || String(field.min);
+      slider.addEventListener("input", () => {
+        num.value = slider.value;
+        commit(slider.value);
+      });
+      num.addEventListener("input", () => {
+        if (num.value !== "") slider.value = num.value;
+        commit(num.value);
+      });
+      box.append(slider, num);
+      return box;
+    }
+    num.addEventListener("input", () => commit(num.value));
+    return num;
+  }
+  if (field.type === "textarea") {
+    const control = document.createElement("textarea");
+    control.rows = 3;
+    control.value = value == null ? "" : String(value);
+    control.placeholder = field.placeholder || "";
+    control.addEventListener("input", () => onFieldChange(field.key, control.value));
+    return control;
+  }
+  const control = document.createElement("input");
+  control.type = "text";
+  control.value = value == null ? "" : String(value);
+  control.placeholder = field.placeholder || "";
+  control.addEventListener("input", () => onFieldChange(field.key, control.value));
+  return control;
+}
+
+function buildRow(field) {
+  const row = document.createElement("div");
+  const isFull = field.span === "full" || field.type === "textarea" || field.key === "conversion_engine";
+  row.className = "row" + (isFull ? " full" : "");
+  row.dataset.key = field.key;
+  const left = document.createElement("div");
+  const label = document.createElement("div");
+  label.className = "label";
+  label.textContent = field.label || field.key;
+  left.append(label);
+  if (field.description) {
+    const hint = document.createElement("div");
+    hint.className = "hint";
+    hint.textContent = field.description;
+    left.append(hint);
+  }
+  const right = document.createElement("div");
+  right.append(buildControl(field));
+  row.append(left, right);
+  return row;
+}
+
+function buildStatusPills(text) {
+  const wrap = document.createElement("div");
+  wrap.className = "status-pills";
+  const chunks = String(text || "").split(/[｜|]/).map((s) => s.trim()).filter(Boolean);
+  chunks.forEach((chunk) => {
+    if (chunk.startsWith("缺就点")) return;
+    const pill = document.createElement("span");
+    let cls = "pill";
+    if (chunk.includes("✓") || chunk.includes("已就绪")) cls += " ok";
+    else if (chunk.includes("✗") || chunk.includes("失败") || chunk.includes("缺失")) cls += " bad";
+    else if (chunk.includes("⬇") || chunk.includes("没有") || chunk.includes("下载")) cls += " warn";
+    pill.className = cls;
+    pill.textContent = chunk;
+    wrap.append(pill);
+  });
+  return wrap;
+}
+
+function buildProbePanel() {
+  const box = document.createElement("div");
+  box.id = "svc-probe-panel";
+  const setup = state.setup;
+  const svc = state.probe || (setup && setup.probe);
+  if (!svc && !setup) return box;
+
+  if (setup) {
+    const banner = document.createElement("div");
+    banner.className = "setup-banner" + (setup.overall_ready ? " ready" : "");
+
+    const main = document.createElement("div");
+    main.className = "sb-main";
+    const title = document.createElement("div");
+    title.className = "sb-title";
+    const desc = document.createElement("div");
+    desc.className = "sb-desc";
+
+    if (setup.overall_ready) {
+      title.textContent = "SVC 翻唱环境已全部就绪";
+      desc.textContent = "绿色运行环境、Seed-VC 基础权重、分离/去混响模型与参考干声均已到位，可直接点歌开唱。";
+    } else if (setup.any_running) {
+      title.textContent = "正在一键配置 SVC 翻唱环境…";
+      desc.textContent = "正在通过 ModelScope 国内高速通道拉取并部署所需资产，请在上方实时队列查看进度、网速与 ETA。";
+    } else if (Number(setup.missing_count) > 0) {
+      const sizeText = Number(setup.missing_bytes) > 0 ? ("（约 " + fmtBytes(setup.missing_bytes) + "）") : "";
+      title.textContent = "零基础一键配置 SVC 翻唱环境";
+      desc.textContent = "检测到尚缺 " + setup.missing_count + " 项" + sizeText + "，点击右侧按钮自动从国内魔搭高速下载、SHA-256 校验、绿色解压到 data/models/nanami_cover/ 并自动合成默认参考干声。";
+    } else {
+      title.textContent = "核心运行环境已就绪，还差参考干声";
+      desc.textContent = "请在下方「换声引擎与音色」选择或一键合成一条 6-12 秒角色参考干声即可开唱。";
+    }
+    main.append(title, desc);
+
+    const actions = document.createElement("div");
+    actions.className = "sb-actions";
+    if (!setup.overall_ready) {
+      const setupBtn = document.createElement("button");
+      setupBtn.type = "button";
+      setupBtn.className = "btn primary";
+      setupBtn.disabled = Boolean(setup.any_running);
+      setupBtn.textContent = setup.any_running ? "一键配置进行中…" : "一键配置 SVC 翻唱环境";
+      setupBtn.addEventListener("click", () => runAction("setup_svc_env", setupBtn, { scope: "all" }));
+      actions.append(setupBtn);
+    }
+    banner.append(main, actions);
+    box.append(banner);
+
+    const grid = document.createElement("div");
+    grid.className = "probe-grid";
+    (setup.checks || []).forEach((it) => {
+      const card = document.createElement("div");
+      card.className = "probe-item";
+      const k = document.createElement("div");
+      k.className = "k";
+      k.textContent = it.title || it.id;
+      const v = document.createElement("div");
+      const cls = it.level === "ok" ? "ok" : (it.level === "bad" ? "err" : "bad");
+      v.className = "v " + cls;
+      v.textContent = it.detail || (it.ok ? "已就绪" : "未就绪");
+      v.title = v.textContent;
+      card.append(k, v);
+      grid.append(card);
+    });
+    box.append(grid);
+    return box;
+  }
+
+  const grid = document.createElement("div");
+  grid.className = "probe-grid";
+  const items = [
+    { k: "SVC 引擎状态", v: svc.ready ? "已就绪" : (svc.detail || "未就绪"), ok: Boolean(svc.ready) },
+    { k: "Python 运行环境", v: svc.python_ok ? (svc.python || "已检测到") : "未找到可用 venv", ok: Boolean(svc.python_ok) },
+    { k: "Seed-VC 仓库与权重", v: (svc.repo_ok && svc.checkpoints_ok) ? "已就绪" : (svc.repo_ok ? "仓库就绪（权重尚未完整缓存）" : "未找到 seed-vc"), ok: Boolean(svc.repo_ok && svc.checkpoints_ok) },
+    {
+      k: "当前参考干声",
+      v: svc.ref_ok ? ((Number(svc.ref_duration_s) ? Number(svc.ref_duration_s).toFixed(1) + "s | " : "") + String(svc.ref_path || "").split(/[\\/]/).pop()) : "未选择或不存在",
+      ok: Boolean(svc.ref_ok),
+    },
+  ];
+  items.forEach((it) => {
+    const card = document.createElement("div");
+    card.className = "probe-item";
+    const k = document.createElement("div");
+    k.className = "k";
+    k.textContent = it.k;
+    const v = document.createElement("div");
+    v.className = "v " + (it.ok ? "ok" : "bad");
+    v.textContent = it.v;
+    v.title = it.v;
+    card.append(k, v);
+    grid.append(card);
+  });
+  box.append(grid);
+  return box;
+}
+
+function buildRefBuilderWidget(group) {
+  const wrap = document.createElement("div");
+  wrap.className = "ref-builder";
+  wrap.id = "ref-builder";
+
+  const title = document.createElement("div");
+  title.className = "rb-title";
+  title.textContent = "参考干声工具箱（无需训练模型，直接从角色语音目录自动拼接约 9 秒纯净参考声）";
+
+  const row = document.createElement("div");
+  row.className = "rb-row";
+
+  const sourceSelect = document.createElement("select");
+  sourceSelect.id = "rb-source";
+  const presetField = (group.fields || []).find((f) => f.key === "svc_ref_preset_dir");
+  const rawOpts = (presetField && presetField.options && presetField.options.length)
+    ? presetField.options
+    : (state.refSources.length ? state.refSources : [{ value: "data/speech/nanami", label: "data/speech/nanami" }]);
+  const opts = rawOpts.filter((opt) => opt && opt.value);
+  const finalOpts = opts.length ? opts : [{ value: "data/speech/nanami", label: "data/speech/nanami" }];
+  finalOpts.forEach((opt) => {
+    const node = document.createElement("option");
+    node.value = String(opt.value || "");
+    node.textContent = String(opt.label || opt.value || "");
+    sourceSelect.append(node);
+  });
+  if (!state.refSourceDir || !finalOpts.some((o) => String(o.value) === state.refSourceDir)) {
+    state.refSourceDir = String(finalOpts[0].value || "");
+  }
+  sourceSelect.value = state.refSourceDir;
+  sourceSelect.addEventListener("change", () => {
+    state.refSourceDir = sourceSelect.value;
+  });
+
+  const nameInput = document.createElement("input");
+  nameInput.type = "text";
+  nameInput.placeholder = "输出名（留空自动命名）";
+  nameInput.value = state.customRefName || "";
+  nameInput.addEventListener("input", () => { state.customRefName = nameInput.value; });
+
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "btn soft";
+  btn.textContent = "一键合成参考干声";
+  btn.addEventListener("click", () => runAction("build_svc_ref", btn, {
+    ref_source: sourceSelect.value,
+    ref_name: nameInput.value.trim(),
+    auto_select: true,
+  }));
+
+  row.append(sourceSelect, nameInput, btn);
+
+  const tip = document.createElement("div");
+  tip.className = "rb-tip";
+  tip.textContent = "自动切除首尾静音、拼接最清晰片段并归一化到 -1 dBFS，落盘到 data/nanami_cover/svc_refs/ 并自动选中。";
+
+  wrap.append(title, row, tip);
+  return wrap;
+}
+
+function buildActionBar(items, tipText) {
+  const box = document.createElement("div");
+  box.className = "card-actions";
+  items.forEach((item) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "btn" + (item.variant ? " " + item.variant : "");
+    button.textContent = item.label;
+    button.addEventListener("click", () => runAction(item.id, button));
+    box.append(button);
+  });
+  if (tipText) {
+    const tip = document.createElement("span");
+    tip.className = "tip";
+    tip.textContent = tipText;
+    box.append(tip);
+  }
+  return box;
+}
+
+function applyVisibility() {
+  document.querySelectorAll("#shell .row").forEach((row) => {
+    const field = state.schema.flatMap((group) => group.fields || []).find((one) => one.key === row.dataset.key);
+    if (!field) return;
+    row.hidden = !isVisible(field);
+  });
+  const rb = el("ref-builder");
+  if (rb) {
+    const isSvc = Boolean(state.draft.rvc) && String(state.draft.conversion_engine || "svc") === "svc";
+    rb.hidden = !isSvc;
+  }
+  applyTabFilter();
+}
+
+function applyTabFilter() {
+  const allow = TAB_GROUPS[state.activeTab];
+  document.querySelectorAll("#shell > section.card").forEach((card) => {
+    const gid = card.dataset.groupId || "";
+    card.hidden = Boolean(allow && !allow.has(gid));
+  });
+}
+
+function render() {
+  const shell = el("shell");
+  shell.textContent = "";
+  const groups = state.schema || [];
+  if (!groups.length) {
+    const empty = document.createElement("p");
+    empty.className = "loading";
+    empty.textContent = "插件没有给出设置项（设置页可能还没注册）。";
+    shell.append(empty);
+    refreshSaveState();
+    return;
+  }
+
+  groups.forEach((group) => {
+    const card = document.createElement("section");
+    card.className = "card";
+    card.id = "group-" + group.id;
+    card.dataset.groupId = group.id;
+
+    const head = document.createElement("div");
+    head.className = "card-head";
+    const title = document.createElement("h2");
+    title.textContent = group.title || group.id;
+    head.append(title);
+    card.append(head);
+
+    if (group.id === "models") {
+      const pills = buildStatusPills(group.description || "");
+      pills.id = "group-models-pills";
+      card.append(pills);
+      card.append(buildProbePanel());
+      card.append(buildActionBar([
+        { id: "probe_svc", label: "自检 SVC 环境", variant: "soft" },
+        { id: "refresh_models", label: "刷新全部状态", variant: "ghost" },
+      ], "随时核验本地 Seed-VC 运行环境、分离模型与参考干声"));
+    } else {
+      if (group.description) {
+        const desc = document.createElement("p");
+        desc.className = "desc";
+        desc.textContent = group.description;
+        card.append(desc);
+      }
+      (group.fields || []).forEach((field) => {
+        if (field.key === "svc_ref_preset_dir") return; // 收纳进下方参考干声工具箱
+        card.append(buildRow(field));
+      });
+      if (group.id === "engine") {
+        card.append(buildRefBuilderWidget(group));
+      }
+      if (group.id === "stage") {
+        card.append(buildActionBar([
+          { id: "download_model", label: "一键下载全部缺失模型", variant: "soft" },
+          { id: "refresh_models", label: "刷新模型状态", variant: "ghost" },
+        ], "也可直接点每个模型下拉右侧的「立即下载」，上方实时展示速度与进度条"));
+      }
+    }
+    shell.append(card);
+  });
+
+  applyVisibility();
+  syncInlineDownloadButtons();
+  refreshSaveState();
+}
+
+/* ── 实时下载中心（500ms 读 downloads.json，不阻塞表单） ────── */
+function isDownloadableModel(name) {
+  return /\.(ckpt|pth|onnx|pt|yaml)$/i.test(String(name || "").trim());
+}
+
+function findDownloadTask(model) {
+  const list = (state.downloads && state.downloads.tasks) || [];
+  return list.find((one) => one && one.model === model) || null;
+}
+
+function fmtBytes(bytes) {
+  const n = Math.max(0, Number(bytes) || 0);
+  if (n >= 1073741824) return (n / 1073741824).toFixed(2) + " GB";
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + " MB";
+  if (n >= 1024) return (n / 1024).toFixed(0) + " KB";
+  return Math.round(n) + " B";
+}
+
+function fmtEta(seconds) {
+  const s = Number(seconds);
+  if (!Number.isFinite(s) || s <= 0) return "";
+  if (s >= 3600) return "约 " + Math.floor(s / 3600) + " 时 " + Math.ceil((s % 3600) / 60) + " 分";
+  if (s >= 60) return "约 " + Math.floor(s / 60) + " 分 " + Math.round(s % 60) + " 秒";
+  return "约 " + Math.max(1, Math.round(s)) + " 秒";
+}
+
+function optionLooksReady(fieldKey, value) {
+  const fields = state.schema.flatMap((g) => g.fields || []);
+  const field = fields.find((f) => f.key === fieldKey);
+  if (!field) return false;
+  const opt = (field.options || []).find((o) => String(o.value) === String(value));
+  const label = String((opt && opt.label) || "");
+  return label.includes("✓") || label.includes("已下载") || label.includes("已就绪");
+}
+
+function syncInlineDownloadButtons() {
+  document.querySelectorAll("[data-inline-dl-key]").forEach((btn) => {
+    const key = btn.dataset.inlineDlKey;
+    const val = String(state.draft[key] || "").trim();
+    if (!val || !isDownloadableModel(val)) {
+      btn.hidden = true;
+      return;
+    }
+    btn.hidden = false;
+    const task = findDownloadTask(val);
+    if (task && task.status === "running") {
+      const pct = Number(task.percent) || 0;
+      btn.className = "btn danger inline-dl-btn";
+      btn.disabled = false;
+      btn.textContent = "取消 " + pct.toFixed(0) + "%";
+      btn.title = "点击取消该模型下载";
+      return;
+    }
+    if ((task && task.status === "done") || optionLooksReady(key, val)) {
+      btn.className = "btn inline-dl-btn ready";
+      btn.disabled = true;
+      btn.textContent = "已就绪 ✓";
+      btn.title = "本地已存在该模型";
+      return;
+    }
+    btn.className = "btn soft inline-dl-btn";
+    btn.disabled = false;
+    btn.textContent = (task && (task.status === "error" || task.status === "cancelled")) ? "重新下载" : "立即下载";
+    btn.title = "多线程高速下载此模型（无需先保存设置）";
+  });
+}
+
+function renderDownloadTray() {
+  const tray = el("download-tray");
+  const listEl = el("dl-list");
+  const badge = el("dl-active-badge");
+  const clearBtn = el("btn-clear-dl");
+  const tasks = ((state.downloads && state.downloads.tasks) || []).slice().sort((a, b) => {
+    const rank = { running: 0, error: 1, cancelled: 2, done: 3 };
+    return (rank[a.status] ?? 9) - (rank[b.status] ?? 9) || ((b.started_at || 0) - (a.started_at || 0));
+  });
+  if (!tasks.length) {
+    tray.hidden = true;
+    syncInlineDownloadButtons();
+    return;
+  }
+  tray.hidden = false;
+  const active = tasks.filter((t) => t.status === "running").length;
+  const finished = tasks.length - active;
+  badge.textContent = active > 0 ? (active + " 个下载中") : ("共 " + tasks.length + " 条记录");
+  clearBtn.style.display = finished > 0 ? "" : "none";
+
+  listEl.textContent = "";
+  tasks.forEach((task) => {
+    const status = String(task.status || "running");
+    const pct = Math.max(0, Math.min(100, Number(task.percent) || 0));
+    const item = document.createElement("div");
+    item.className = "dl-item " + status;
+
+    const top = document.createElement("div");
+    top.className = "dl-top";
+
+    const name = document.createElement("span");
+    name.className = "dl-name";
+    name.textContent = task.label || task.model || "未知模型";
+    name.title = task.model || "";
+    top.append(name);
+
+    const statusTag = document.createElement("span");
+    const msgText = String(task.message || "");
+    const isDeploying = msgText.includes("解压") || msgText.includes("部署");
+    if (status === "running") {
+      statusTag.className = "dl-tag warn";
+      if (isDeploying) {
+        statusTag.textContent = pct > 0 ? ("部署中 " + pct.toFixed(0) + "%") : "解压部署中…";
+      } else {
+        statusTag.textContent = pct > 0 ? ("下载中 " + pct.toFixed(1) + "%") : "连接测速中…";
+      }
+    } else if (status === "done") {
+      statusTag.className = "dl-tag ok";
+      statusTag.textContent = "已就绪 ✓";
+    } else if (status === "cancelled") {
+      statusTag.className = "dl-tag warn";
+      statusTag.textContent = "已取消（支持续传）";
+    } else {
+      statusTag.className = "dl-tag bad";
+      statusTag.textContent = "下载失败";
+    }
+    top.append(statusTag);
+
+    if (task.source_host) {
+      const hostTag = document.createElement("span");
+      hostTag.className = "dl-tag mirror";
+      hostTag.textContent = task.source_host;
+      top.append(hostTag);
+    }
+    if (status === "running" && Number(task.connections) > 1) {
+      const connTag = document.createElement("span");
+      connTag.className = "dl-tag";
+      connTag.textContent = task.connections + " 线程并发";
+      top.append(connTag);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "dl-actions";
+    if (status === "running") {
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "btn mini danger";
+      cancelBtn.textContent = "取消";
+      cancelBtn.addEventListener("click", () => triggerDownloadAction("cancel_download", { model: task.model }, cancelBtn));
+      actions.append(cancelBtn);
+    } else if (status === "error" || status === "cancelled") {
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "btn mini soft";
+      retryBtn.textContent = status === "cancelled" ? "继续下载" : "重试";
+      retryBtn.addEventListener("click", () => triggerDownloadAction("download_model", { model: task.model }, retryBtn));
+      actions.append(retryBtn);
+    }
+    top.append(actions);
+
+    const bar = document.createElement("div");
+    bar.className = "dl-bar";
+    const fill = document.createElement("i");
+    fill.style.width = (status === "done" ? 100 : pct) + "%";
+    bar.append(fill);
+
+    const meta = document.createElement("div");
+    meta.className = "dl-meta";
+    const leftMeta = document.createElement("span");
+    const sizeInfo = Number(task.total_bytes) > 0
+      ? (fmtBytes(task.done_bytes) + " / " + fmtBytes(task.total_bytes))
+      : (Number(task.done_bytes) > 0 ? ("已下载 " + fmtBytes(task.done_bytes)) : "");
+    if (status === "error") {
+      leftMeta.className = "err";
+      leftMeta.textContent = task.error || task.message || "下载失败";
+    } else {
+      leftMeta.textContent = [sizeInfo, task.message || ""].filter(Boolean).join(" | ") || "准备中…";
+    }
+
+    const rightMeta = document.createElement("span");
+    if (status === "running") {
+      const rateText = task.rate || (Number(task.speed_bps) > 0 ? (fmtBytes(task.speed_bps) + "/s") : "");
+      const etaText = fmtEta(task.eta_seconds);
+      rightMeta.innerHTML = (rateText ? '<span class="speed">' + rateText + "</span>" : "")
+        + (rateText && etaText ? " | " : "")
+        + (etaText ? ("剩余 " + etaText) : "");
+    } else if (status === "done" && Number(task.elapsed) > 0) {
+      rightMeta.textContent = "用时 " + Math.max(1, Math.round(Number(task.elapsed))) + " 秒";
+    }
+    meta.append(leftMeta, rightMeta);
+
+    item.append(top, bar, meta);
+    listEl.append(item);
+  });
+  syncInlineDownloadButtons();
+}
+
+function ingestDownloadsSnapshot(snap) {
+  if (!snap || typeof snap !== "object") return;
+  const tasks = Array.isArray(snap.tasks) ? snap.tasks : [];
+  const nextRunning = new Set(tasks.filter((t) => t && t.status === "running").map((t) => t.model));
+  const newlyFinished = [];
+  state.prevRunning.forEach((model) => {
+    if (!nextRunning.has(model)) {
+      const finishedTask = tasks.find((t) => t && t.model === model);
+      if (finishedTask && finishedTask.status === "done") newlyFinished.push(model);
+    }
+  });
+  state.prevRunning = nextRunning;
+  state.downloads = {
+    updated_at: Number(snap.updated_at) || 0,
+    active_count: nextRunning.size,
+    tasks,
+  };
+  renderDownloadTray();
+  if (newlyFinished.length) {
+    const labels = newlyFinished.map((id) => {
+      const found = tasks.find((t) => t && t.model === id);
+      return (found && found.label) || id;
+    });
+    toast("已安装就绪：" + labels.join("、"), "ok");
+    syncSchemaPreservingDraft();
+    silentProbe();
+  }
+}
+
+async function syncSchemaPreservingDraft() {
+  try {
+    const page = findPage(await apiGet());
+    if (!page || !page.schema) return;
+    applyPage(page, { resetDraft: !dirty() });
+  } catch (error) {
+    // 忽略偶发读取失败
+  }
+}
+
+function scheduleDownloadPoll(delay) {
+  window.clearTimeout(state.dlTimer);
+  state.dlTimer = window.setTimeout(pollDownloads, delay);
+}
+
+async function pollDownloads() {
+  try {
+    if (document.hidden) {
+      scheduleDownloadPoll(2500);
+      return;
+    }
+    const resp = await fetch(DOWNLOADS_URL + "?_=" + Date.now(), { cache: "no-store" });
+    if (resp.ok) {
+      const data = await resp.json();
+      ingestDownloadsSnapshot(data);
+    }
+  } catch (error) {
+    // 首次初始化前可能尚无 downloads.json
+  }
+  const active = Number(state.downloads && state.downloads.active_count) || 0;
+  scheduleDownloadPoll(active > 0 ? 500 : 4000);
+}
+
+async function triggerDownloadAction(actionId, extraPayload, button) {
+  if (button) button.classList.add("busy");
+  try {
+    const payload = Object.assign({}, state.draft, extraPayload || {});
+    const result = await apiPost("/actions/" + encodeURIComponent(actionId), { values: payload });
+    if (result.result && result.result.downloads) {
+      ingestDownloadsSnapshot(result.result.downloads);
+    }
+    const isErr = Boolean(result.result && result.result.kind === "error");
+    const msg = (result.result && result.result.message) || result.message || "完成";
+    toast(msg, isErr ? "bad" : "ok");
+    scheduleDownloadPoll(300);
+  } catch (error) {
+    toast("操作失败：" + (error && error.message ? error.message : error), "bad");
+  } finally {
+    if (button) button.classList.remove("busy");
+  }
+}
+
+function updateStatusOnly(page) {
+  const group = (page.schema || []).find((one) => one.id === "models");
+  const node = el("group-models-pills");
+  if (group && node) {
+    const fresh = buildStatusPills(group.description || "");
+    fresh.id = "group-models-pills";
+    node.replaceWith(fresh);
+  }
+}
+
+function applyPage(page, options) {
+  const opts = options || {};
+  state.schema = page.schema || [];
+  if (opts.resetDraft || !Object.keys(state.saved).length) {
+    state.draft = Object.assign({}, page.values || {});
+    state.saved = Object.assign({}, page.values || {});
+  } else {
+    state.saved = Object.assign({}, page.values || {});
+  }
+  state.signature = JSON.stringify([state.schema, state.saved]);
+  render();
+}
+
+async function runAction(actionId, button, extraPayload) {
+  if (state.busy) return;
+  state.busy = (ACTION_LABEL[actionId] || actionId) + "…";
+  if (button) button.classList.add("busy");
+  refreshSaveState();
+  try {
+    const payload = Object.assign({}, state.draft, extraPayload || {});
+    const result = await apiPost("/actions/" + encodeURIComponent(actionId), { values: payload });
+    if (result.result && result.result.svc) {
+      state.probe = result.result.svc;
+    }
+    if (result.result && result.result.setup) {
+      state.setup = result.result.setup;
+    }
+    if (result.result && result.result.downloads) {
+      ingestDownloadsSnapshot(result.result.downloads);
+    }
+    if (result.result && Array.isArray(result.result.ref_sources)) {
+      state.refSources = result.result.ref_sources;
+    }
+    const resetDraft = actionId === "build_svc_ref" && Boolean(result.result && result.result.ref_path);
+    if (result.page && result.page.schema) {
+      applyPage(result.page, { resetDraft });
+    } else if (state.probe || state.setup) {
+      render();
+    }
+    const isErr = Boolean(result.result && result.result.kind === "error");
+    const msg = (result.result && result.result.message) || result.message || "完成";
+    toast(msg, isErr ? "bad" : "ok");
+    if (!isErr && (actionId === "download_model" || actionId === "setup_svc_env")) {
+      scheduleDownloadPoll(250);
+    }
+  } catch (error) {
+    toast("操作没成功：" + (error && error.message ? error.message : error), "bad");
+  } finally {
+    state.busy = "";
+    if (button) button.classList.remove("busy");
+    refreshSaveState();
+  }
+}
+
+async function saveSettings() {
+  if (state.busy || !dirty()) return;
+  state.busy = "保存中…";
+  refreshSaveState();
+  try {
+    const result = await apiPost("/config", { values: state.draft });
+    applyPage(result.page || {}, { resetDraft: true });
+    toast("设置已保存，下一首立即生效。", "ok");
+    silentProbe();
+  } catch (error) {
+    toast("保存失败：" + (error && error.message ? error.message : error), "bad");
+  } finally {
+    state.busy = "";
+    refreshSaveState();
+  }
+}
+
+async function silentProbe() {
+  try {
+    const result = await apiPost("/actions/probe_svc", { values: state.draft });
+    if (result.result && (result.result.svc || result.result.setup)) {
+      if (result.result.svc) state.probe = result.result.svc;
+      if (result.result.setup) state.setup = result.result.setup;
+      if (Array.isArray(result.result.ref_sources)) {
+        state.refSources = result.result.ref_sources;
+      }
+      const oldPanel = el("svc-probe-panel");
+      if (oldPanel) oldPanel.replaceWith(buildProbePanel());
+    }
+  } catch (error) {
+    // 静默忽略，等用户手动自检
+  }
+}
+
+function schedulePoll(delay) {
+  window.clearTimeout(state.timer);
+  state.timer = window.setTimeout(poll, delay);
+}
+
+async function poll() {
+  try {
+    if (document.hidden) {
+      schedulePoll(3000);
+      return;
+    }
+    const page = findPage(await apiGet());
+    if (!page) {
+      schedulePoll(3000);
+      return;
+    }
+    const signature = JSON.stringify([page.schema || [], page.values || {}]);
+    if (signature === state.signature) {
+      schedulePoll(2500);
+      return;
+    }
+    const active = document.activeElement;
+    const typing = Boolean(active && active.tagName && /^(INPUT|SELECT|TEXTAREA)$/.test(active.tagName));
+    if (dirty() || typing) {
+      updateStatusOnly(page);
+      schedulePoll(2500);
+      return;
+    }
+    applyPage(page, { resetDraft: true });
+    schedulePoll(2500);
+  } catch (error) {
+    setLamp("", "离线（" + (error && error.message ? error.message : error) + "）");
+    schedulePoll(5000);
+  }
+}
+
+document.querySelectorAll("#tabs button").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    state.activeTab = btn.dataset.tab || "all";
+    document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("active", b === btn));
+    applyTabFilter();
+  });
+});
+
+async function boot() {
+  el("save").addEventListener("click", saveSettings);
+  el("btn-clear-dl").addEventListener("click", (e) => triggerDownloadAction("clear_downloads", {}, e.currentTarget));
+  document.addEventListener("keydown", (event) => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+      event.preventDefault();
+      saveSettings();
+    }
+  });
+  await loadRuntime();
+  try {
+    const page = findPage(await apiGet());
+    if (!page) {
+      el("loading").textContent = "插件没给这个页面（可能还没注册）。";
+      return;
+    }
+    applyPage(page, { resetDraft: true });
+    setLamp("on", "已同步");
+    silentProbe();
+    pollDownloads();
+    schedulePoll(3000);
+  } catch (error) {
+    el("loading").textContent = "读设置失败：" + (error && error.message ? error.message : error);
+    setLamp("", "离线");
+  }
+}
+
+boot();
+</script>
+</body>
+</html>

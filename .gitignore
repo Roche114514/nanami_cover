@@ -2,6 +2,8 @@ __pycache__/
 *.pyc
 web/queue.json
 web/queue.json.tmp
+web/downloads.json
+web/downloads.json.tmp
 .DS_Store
 # 页面用的本机 token，只在本机生成，不进仓库
 web/runtime.json

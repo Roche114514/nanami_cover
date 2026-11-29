@@ -19,14 +19,19 @@ from __future__ import annotations
 import json
 import logging
 import os
+import queue
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
+
+from . import svc
+from .sep_runner import validate_overlap
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +61,25 @@ _PITCH_OFF_RE = re.compile(r"原调|原key|原\s*key|不要移调|别移调|别�
 _ORDER_RE = re.compile(
     r"(?:再唱一遍|再唱一次|唱一遍|唱一次|唱一首|唱首|唱一个|唱个|唱一下|唱唱看"
     r"|来一首|来首|来一段|点一首|点首|点个|点歌|想听)"
+)
+
+
+
+def _harmony_mode(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    if text in ("off", "triple", "keep"):
+        return text
+    return "keep"
+
+
+def _conversion_engine(value: Any, default: str = "svc") -> str:
+    engine = str(value or "").strip().lower()
+    return engine if engine in ("svc", "rvc") else default
+
+
+_SVC_KEYS = (
+    "conversion_engine", "svc_ref_audio", "svc_steps", "svc_cfg_rate", "svc_f0_clean",
+    "svc_mix_mode", "karaoke_model", "svc_python", "svc_repo", "svc_cache_dir",
 )
 
 
@@ -100,6 +124,16 @@ class CoverSettings:
     # 三道模型处理各自可以单独关掉；关掉哪道就不调那个模型
     skip_uvr: bool = False
     skip_rvc: bool = False
+    conversion_engine: str = "svc"
+    svc_ref_audio: str = ""
+    svc_steps: int = svc.DEFAULT_STEPS
+    svc_cfg_rate: float = svc.DEFAULT_CFG_RATE
+    svc_f0_clean: bool = True
+    svc_mix_mode: str = "auto_loudness"
+    karaoke_model: str = "duality_mix"
+    svc_python: str = ""
+    svc_repo: str = ""
+    svc_cache_dir: str = ""
     # 换声用的 RVC 模型（相对 app_root 或绝对路径）。默认用作者自己训练的 XC5
     rvc_model: str = "data/models/rvc/XC5.pth"
     rvc_index: str = "data/models/rvc/XC5.index"
@@ -111,12 +145,15 @@ class CoverSettings:
     skip_deecho: bool = False
     # 换成 audio-separator 的去混响模型（更温和）：留空 = 用原来那个 FoxJoy VR-DeEchoAggressive。
     # FoxJoy 的 aggressive 版压得狠，容易把人声也削薄；Roformer 的"温和版"保真好得多。
-    dereverb_model: str = "dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt"
+    dereverb_model: str = "dereverb_bs_roformer_anvuew_sdr_22.5050.ckpt"
     # 去混响用的模型缓存目录（和 UVR 分离共用）
     model_dir: str = ""
     # 分离（去伴奏）用的模型：留空＝沿用 3_HP-Vocal-UVR（VR 老模型）；
     # 填 Roformer 名＝走 audio-separator（人声 SDR 12.6 vs 8–9，明显更干净）
     separator_model: str = "vocals_mel_band_roformer.ckpt"
+    sep_overlap: int = 2
+    # 和声处理：keep = 三轨分离（原曲伴唱不换声直接混入成品）；triple = 三轨丢弃伴唱；off = 老链路
+    harmony_mode: str = "keep"
     # 音高：auto 按源人声自动移到舒适区；off 不移调；数字 = 手动半音
     pitch_mode: str = "auto"
     pitch_target_hz: float = 300.0
@@ -168,6 +205,16 @@ class CoverSettings:
             pick_index=max(0, min(7, int(raw.get("pick_index", base.pick_index) or 0))),
             skip_uvr=_skip_flag(raw, "uvr", "skip_uvr", base.skip_uvr),
             skip_rvc=_skip_flag(raw, "rvc", "skip_rvc", base.skip_rvc),
+            conversion_engine=_conversion_engine(raw.get("conversion_engine")),
+            svc_ref_audio=str(raw.get("svc_ref_audio") or "").strip(),
+            svc_steps=int(svc.bounded_number(raw.get("svc_steps"), base.svc_steps, 10, 50)),
+            svc_cfg_rate=svc.bounded_number(raw.get("svc_cfg_rate"), base.svc_cfg_rate, 0, 1.5),
+            svc_f0_clean=bool(raw.get("svc_f0_clean", base.svc_f0_clean)),
+            svc_mix_mode="fixed_gain" if raw.get("svc_mix_mode") == "fixed_gain" else base.svc_mix_mode,
+            karaoke_model=str(raw.get("karaoke_model") or "").strip() or base.karaoke_model,
+            svc_python=str(raw.get("svc_python") or "").strip(),
+            svc_repo=str(raw.get("svc_repo") or "").strip(),
+            svc_cache_dir=str(raw.get("svc_cache_dir") or "").strip(),
             rvc_model=str(raw.get("rvc_model") or base.rvc_model).strip(),
             rvc_index=str(raw.get("rvc_index") or base.rvc_index).strip(),
             rvc_index_rate=max(0.0, min(1.0, float(raw.get("rvc_index_rate", base.rvc_index_rate) or 0.0))),
@@ -183,6 +230,8 @@ class CoverSettings:
             separator_model=(base.separator_model if "separator_model" not in raw
                              else (str(raw.get("separator_model") or "").strip()
                                    or base.separator_model)),
+            sep_overlap=validate_overlap(raw.get("sep_overlap")),
+            harmony_mode=_harmony_mode(raw.get("harmony_mode", base.harmony_mode)),
             cache=bool(raw.get("cache", base.cache)),
             player_volume=_clamp(raw.get("player_volume"), base.player_volume),
             player_autoplay=bool(raw.get("player_autoplay", base.player_autoplay)),
@@ -203,12 +252,17 @@ class SettingsStore:
 
     def __init__(self, path: Path) -> None:
         self._path = path
-        self._mtime = -1.0
+        self._mtime = -1
         self._settings = CoverSettings()
+        self._lock = threading.Lock()
 
     def get(self) -> CoverSettings:
+        with self._lock:
+            return self._reload()
+
+    def _reload(self) -> CoverSettings:
         try:
-            mtime = os.stat(self._path).st_mtime
+            mtime = self._path.stat().st_mtime_ns
         except OSError:
             return self._settings
         if mtime == self._mtime:
@@ -234,17 +288,31 @@ class SettingsStore:
         不用 yaml.safe_dump：那会把注释和顺序全冲掉，而这份文件的注释就是说明书。
         所以按行改：找到顶层 `key:` 就换值，保留缩进和行尾注释；找不到就追加。
         """
+        with self._lock:
+            self._save(values)
+
+    def _save(self, values: dict[str, Any]) -> None:
         path = self._path
         try:
             text = path.read_text(encoding="utf-8")
         except OSError:
             text = ""
         lines = text.splitlines()
-        for key, value in _flatten_settings(values).items():
+        patch = _flatten_settings(values)
+        for positive, negative in (("uvr", "skip_uvr"), ("rvc", "skip_rvc"), ("deecho", "skip_deecho")):
+            if negative in patch and any(line.startswith(f"{positive}:") for line in lines):
+                patch[positive] = not patch[negative]
+        for key, value in patch.items():
             lines = _set_scalar(lines, key, _yaml_scalar(value))
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
-        self._mtime = -1.0
+        with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+        try:
+            temporary.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        self._mtime = -1
         logger.info("nanami_cover: 设置已保存 %s", path)
 
 
@@ -275,8 +343,11 @@ _SETTING_KEYS: tuple[str, ...] = (
     "player_volume",
     "player_autoplay",
     "separator_model",
+    "sep_overlap",
+    "harmony_mode",
     "dereverb_model",
     "play_channel",
+    *_SVC_KEYS,
 )
 
 
@@ -327,12 +398,15 @@ class CoverJob:
     skip_deecho: bool = False
     # 换成 audio-separator 的去混响模型（更温和）：留空 = 用原来那个 FoxJoy VR-DeEchoAggressive。
     # FoxJoy 的 aggressive 版压得狠，容易把人声也削薄；Roformer 的"温和版"保真好得多。
-    dereverb_model: str = "dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt"
+    dereverb_model: str = "dereverb_bs_roformer_anvuew_sdr_22.5050.ckpt"
     # 去混响用的模型缓存目录（和 UVR 分离共用）
     model_dir: str = ""
     # 分离（去伴奏）用的模型：留空＝沿用 3_HP-Vocal-UVR（VR 老模型）；
     # 填 Roformer 名＝走 audio-separator（人声 SDR 12.6 vs 8–9，明显更干净）
     separator_model: str = "vocals_mel_band_roformer.ckpt"
+    sep_overlap: int = 2
+    # 和声处理：keep = 三轨保留原曲和声直接混入；triple = 三轨丢弃伴唱；off = 老链路
+    harmony_mode: str = "keep"
     # 音高：auto 按源人声自动移到舒适区；off 不移调；数字 = 手动半音
     pitch_mode: str = "auto"
     pitch_target_hz: float = 300.0
@@ -360,6 +434,17 @@ class CoverJob:
     pitch_max_shift: int = 24
     pitch_max_down: int = 2
     pitch_max_up: int = 5
+    conversion_engine: str = "svc"
+    svc_ref_audio: str = ""
+    svc_steps: int = svc.DEFAULT_STEPS
+    svc_cfg_rate: float = svc.DEFAULT_CFG_RATE
+    svc_f0_clean: bool = True
+    svc_mix_mode: str = "auto_loudness"
+    karaoke_model: str = "duality_mix"
+    svc_python: str = ""
+    svc_repo: str = ""
+    svc_cache_dir: str = ""
+    bypass_cache: bool = False
 
     @property
     def title(self) -> str:
@@ -371,7 +456,14 @@ class CoverJob:
 
 
 class CoverRunner:
-    """起子进程跑流水线；同一时刻只允许一首（省显存，也免得用户听不清哪首是哪首）。"""
+    """跑流水线；同一时刻只允许一首（省显存，也免得用户听不清哪首是哪首）。
+
+    进程模型（0.6 起）：插件里留**一个常驻的重活 worker**（`runner.py --serve`），
+    一首接一首地喂给它。以前是"每首歌起一个新进程"，而光 import
+    torch / audio_separator / rvc_python 就要 12～25 秒，一首歌白等好几次；
+    现在 import 只付一次，模型仍然一个阶段一个（跑完就卸，8GB 卡上别硬塞）。
+    worker 死了（OOM / 被超时杀掉）下一首会自动重起。
+    """
 
     def __init__(self, settings_provider: Callable[[], CoverSettings], *, script: Path | None = None) -> None:
         self._settings = settings_provider
@@ -381,58 +473,91 @@ class CoverRunner:
         self._busy = False
         self._last_error = ""
         self._deps_ok: bool | None = None
+        self._deps_config: CoverSettings | None = None
         self._chosen: tuple[Path, Path] | None = None
+        self._chosen_config: CoverSettings | None = None
+        # 常驻 worker：进程、输出队列、流水号
+        self._worker: subprocess.Popen | None = None
+        self._worker_key: tuple | None = None
+        self._worker_lock = threading.Lock()
+        self._lines: "queue.Queue[str | None]" = queue.Queue()
+        self._seq = 0
 
     # ── 环境探测 ────────────────────────────────────────────────────────
-    def candidates(self) -> list[tuple[Path, Path]]:
+    def candidates(self, cfg: CoverSettings | None = None) -> list[tuple[Path, Path]]:
         """所有"看起来能跑"的 (解释器, app_root)，按优先级排序。"""
-        cfg = self._settings()
+        cfg = cfg or self._settings()
         roots: list[Path] = []
         if cfg.app_root:
-            roots.append(Path(cfg.app_root))
+            roots.append(Path(cfg.app_root).expanduser().resolve())
+        if cfg.conversion_engine == "svc":
+            roots.append(svc.INSTALL_ROOT)
         roots.extend(_candidate_app_roots())
         out: list[tuple[Path, Path]] = []
         seen: set[tuple[str, str]] = set()
         for root in roots:
-            if not (root / "live" / "music_cover_pipeline.py").is_file():
+            is_svc_install = cfg.conversion_engine == "svc" and root == svc.INSTALL_ROOT.resolve()
+            if not is_svc_install and not (root / "live" / "music_cover_pipeline.py").is_file():
                 continue
-            exe = Path(cfg.runner_python) if cfg.runner_python else _default_python(root)
-            if not exe or not Path(exe).is_file():
-                continue
-            key = (str(exe).lower(), str(root).lower())
-            if key in seen:
-                continue
-            seen.add(key)
-            out.append((Path(exe), root))
+            executables: list[Path | None] = []
+            if cfg.conversion_engine == "svc":
+                executables.append(svc.resolve_svc_python(cfg.svc_python, root))
+            executables.append(svc.rooted_path(cfg.runner_python, root) if cfg.runner_python else _default_python(root))
+            for exe in executables:
+                if not exe or not exe.is_file():
+                    continue
+                key = (str(exe).lower(), str(root).lower())
+                if key not in seen:
+                    seen.add(key)
+                    out.append((exe, root))
         return out
 
-    def resolve_runner(self) -> tuple[Path | None, Path | None]:
-        """→ (解释器, app_root)。优先返回**依赖探测通过**的那个（结果缓存）。"""
+    def invalidate_cache(self) -> None:
         with self._lock:
-            chosen = self._chosen
+            self._deps_ok = None
+            self._deps_config = None
+            self._chosen = None
+            self._chosen_config = None
+
+    def resolve_runner(self, cfg: CoverSettings | None = None) -> tuple[Path | None, Path | None]:
+        """→ (解释器, app_root)。优先返回**依赖探测通过**的那个（结果缓存）。"""
+        cfg = cfg or self._settings()
+        with self._lock:
+            chosen = self._chosen if self._chosen_config == cfg else None
         if chosen is not None:
             return chosen
-        candidates = self.candidates()
+        candidates = self.candidates(cfg)
         if not candidates:
             return None, None
         for python, root in candidates:
-            ok, _detail = self._probe_deps(python, root)
+            ok, _detail = self._probe_deps(python, root, cfg)
             if ok:
                 with self._lock:
                     self._chosen = (python, root)
+                    self._chosen_config = cfg
                 logger.info("nanami_cover: 用 %s 跑流水线（%s）", python, root)
                 return python, root
         # 一个都不行：返回第一个，好让报错落到具体那个解释器上
         return candidates[0]
 
-    def _probe_deps(self, python: Path, root: Path) -> tuple[bool, str]:
-        code = "import audio_separator, rvc_python, torch; print('ok')"
+    def _probe_deps(self, python: Path, root: Path, cfg: CoverSettings | None = None) -> tuple[bool, str]:
+        cfg = cfg or self._settings()
+        if cfg.conversion_engine == "rvc" and not cfg.skip_rvc:
+            code = "import audio_separator, rvc_python, torch; print('ok')"
+            timeout = 180
+        else:
+            modules = ("numpy", "scipy") if cfg.skip_uvr and cfg.skip_deecho else ("audio_separator", "torch")
+            code = ("from importlib.util import find_spec; "
+                    f"missing = [name for name in {modules!r} if find_spec(name) is None]; "
+                    "print('缺少依赖: ' + ', '.join(missing) if missing else 'ok')")
+            timeout = 5
         try:
             done = subprocess.run(
-                [str(python), "-c", code], cwd=str(root), capture_output=True,
-                text=True, encoding="utf-8", errors="replace", timeout=180,
+                [str(python), "-B", "-X", "utf8", "-c", code], cwd=str(root), capture_output=True,
+                env=svc.python_environment(python, root),
+                text=True, encoding="utf-8", errors="replace", timeout=timeout, **_no_window(),
             )
-            if "ok" in (done.stdout or ""):
+            if done.returncode == 0 and "ok" in done.stdout.splitlines():
                 return True, ""
             return False, (done.stderr or done.stdout or "").strip()[-300:]
         except Exception as exc:  # noqa: BLE001
@@ -440,21 +565,40 @@ class CoverRunner:
 
     def check_deps(self, *, force: bool = False) -> tuple[bool, str]:
         """那个解释器能不能 import 三件套。结果缓存（第一次问要几秒）。"""
+        cfg = self._settings()
         with self._lock:
-            if self._deps_ok is not None and not force:
+            if self._deps_ok is not None and self._deps_config == cfg and not force:
                 return self._deps_ok, self._last_error
-        python, root = self.resolve_runner()
+        python, root = self.resolve_runner(cfg)
         if python is None or root is None:
             self._deps_ok = False
             self._last_error = "找不到能跑翻唱流水线的解释器（settings 里的 app_root / runner_python）"
             return False, self._last_error
-        ok, detail = self._probe_deps(python, root)
+        ok, detail = self._probe_deps(python, root, cfg)
+        if ok and cfg.conversion_engine == "svc" and not cfg.skip_rvc:
+            svc_root = svc.rooted_path(cfg.app_root, svc.INSTALL_ROOT) if cfg.app_root else svc.INSTALL_ROOT
+            probe = svc.probe_svc_env(cfg, svc_root)
+            ok = probe["python_ok"] and probe["repo_ok"]
+            detail = "" if ok else probe["detail"]
         with self._lock:
             self._deps_ok = ok
             self._last_error = detail
+            self._deps_config = cfg
         if not ok:
             logger.warning("nanami_cover: 依赖自检没过（%s）：%s", python, detail)
         return ok, detail
+
+    def prewarm(self) -> None:
+        """提前起好常驻 worker，让 torch / rvc_python 在后台先完成 import。"""
+        cfg = self._settings()
+        python, root = self.resolve_runner(cfg)
+        if python is None or root is None:
+            return
+        try:
+            with self._worker_lock:
+                self._ensure_worker(python, root, cfg, lambda text: logger.debug("nanami_cover(prewarm): %s", text))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("nanami_cover: 后台预热常驻进程跳过：%s", exc)
 
     # ── 跑 ──────────────────────────────────────────────────────────────
     @property
@@ -473,8 +617,17 @@ class CoverRunner:
         on_log: Callable[[str], None] | None = None,
         work_dir: str = "",
         pitch_mode: str = "",
+        conversion_engine: str = "",
+        svc_ref_audio: str | None = None,
+        bypass_cache: bool = False,
+        settings_snapshot: CoverSettings | None = None,
     ) -> tuple[bool, str]:
-        cfg = self._settings()
+        cfg = settings_snapshot or self._settings()
+        cfg = replace(
+            cfg, conversion_engine=_conversion_engine(conversion_engine, cfg.conversion_engine),
+            svc_ref_audio=cfg.svc_ref_audio if svc_ref_audio is None else svc_ref_audio,
+            skip_rvc=cfg.skip_rvc if skip_rvc is None else skip_rvc,
+        )
         query = str(query or "").strip()
         if not query:
             return False, "没说要唱哪首"
@@ -482,7 +635,7 @@ class CoverRunner:
             if self._busy:
                 return False, "上一首还在做"
             self._busy = True
-        python, root = self.resolve_runner()
+        python, root = self.resolve_runner(cfg)
         if python is None or root is None:
             with self._lock:
                 self._busy = False
@@ -493,7 +646,7 @@ class CoverRunner:
             source=(source or cfg.source),
             pick_index=cfg.pick_index if pick_index is None else pick_index,
             skip_uvr=cfg.skip_uvr,
-            skip_rvc=cfg.skip_rvc if skip_rvc is None else skip_rvc,
+            skip_rvc=cfg.skip_rvc,
             model=cfg.rvc_model,
             index=cfg.rvc_index,
             pitch_mode=(pitch_mode or cfg.pitch_mode),
@@ -507,6 +660,10 @@ class CoverRunner:
             dereverb_model=cfg.dereverb_model,
             model_dir=cfg.model_dir,
             separator_model=cfg.separator_model,
+            sep_overlap=cfg.sep_overlap,
+            harmony_mode=cfg.harmony_mode,
+            bypass_cache=bypass_cache,
+            **{key: getattr(cfg, key) for key in _SVC_KEYS},
         )
         job.work_dir = work_dir
         thread = threading.Thread(target=self._run, args=(job, python, root, cfg, on_done, on_log),
@@ -516,82 +673,229 @@ class CoverRunner:
 
     def _run(self, job: CoverJob, python: Path, root: Path, cfg: CoverSettings,
              on_done: Callable[[CoverJob], None], on_log: Callable[[str], None] | None = None) -> None:
-        request = json.dumps(
-            {"query": job.query, "source": job.source, "pick_index": job.pick_index,
-             "skip_uvr": job.skip_uvr, "skip_rvc": job.skip_rvc,
-             "model": job.model, "index": job.index,
-             "vocal_gain": job.vocal_gain, "skip_deecho": job.skip_deecho,
-             "dereverb_model": job.dereverb_model, "model_dir": job.model_dir,
-             "separator_model": job.separator_model,
-             "index_rate": job.index_rate, "work_dir": job.work_dir,
-             "pitch_mode": job.pitch_mode, "pitch_target": job.pitch_target,
-             "pitch_max_shift": job.pitch_max_shift,
-             "pitch_max_down": job.pitch_max_down, "pitch_max_up": job.pitch_max_up},
-            ensure_ascii=False,
-        )
+        request = {
+            "query": job.query, "source": job.source, "pick_index": job.pick_index,
+            "skip_uvr": job.skip_uvr, "skip_rvc": job.skip_rvc,
+            "model": job.model, "index": job.index,
+            "vocal_gain": job.vocal_gain, "skip_deecho": job.skip_deecho,
+            "dereverb_model": job.dereverb_model, "model_dir": job.model_dir,
+            "separator_model": job.separator_model,
+            "sep_overlap": job.sep_overlap,
+            "harmony_mode": job.harmony_mode,
+            **{key: getattr(job, key) for key in _SVC_KEYS},
+            "svc_app_root": str(svc.rooted_path(cfg.app_root, svc.INSTALL_ROOT) if cfg.app_root else svc.INSTALL_ROOT),
+            "index_rate": job.index_rate, "work_dir": job.work_dir,
+            "pitch_mode": job.pitch_mode, "pitch_target": job.pitch_target,
+            "pitch_max_shift": job.pitch_max_shift,
+            "pitch_max_down": job.pitch_max_down, "pitch_max_up": job.pitch_max_up,
+        }
         logger.info("nanami_cover: 开始 %r（source=%s, skip_rvc=%s）", job.query, job.source, job.skip_rvc)
-        try:
-            proc = subprocess.Popen(
-                [str(python), str(self._script), "--app-root", str(root)],
-                cwd=str(root), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, encoding="utf-8", errors="replace", bufsize=1,
-                **_no_window(),
-            )
-        except Exception as exc:  # noqa: BLE001
-            job.error = f"起不来子进程：{type(exc).__name__}: {exc}"
-            self._finish(job, on_done)
-            return
-
         deadline = time.time() + cfg.timeout
-        try:
-            if proc.stdin is not None:
-                proc.stdin.write(request + "\n")
-                proc.stdin.flush()
-                proc.stdin.close()
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                line = line.strip()
-                if not line:
-                    continue
+
+        def log_line(text: str) -> None:
+            job.log.append(text)
+            logger.info("nanami_cover: %s", text)
+            if on_log is not None:
                 try:
-                    payload = json.loads(line)
-                except ValueError:
-                    job.log.append(line)
-                    continue
-                kind = str(payload.get("type") or "")
-                if kind == "log":
-                    text = str(payload.get("text") or "")
-                    job.log.append(text)
-                    logger.info("nanami_cover: %s", text)
-                    if on_log is not None:
-                        try:
-                            on_log(text)
-                        except Exception:  # noqa: BLE001
-                            logger.exception("nanami_cover: on_log 回调出错")
-                elif kind == "done":
-                    job.final = str(payload.get("final") or "")
-                    job.job_dir = str(payload.get("job_dir") or "")
-                elif kind == "error":
-                    job.error = str(payload.get("message") or "未知错误")
-                if time.time() > deadline:
-                    break
-            code = proc.wait(timeout=max(5.0, deadline - time.time()))
-            if code != 0 and not job.error:
-                stderr = ""
-                if proc.stderr is not None:
-                    stderr = (proc.stderr.read() or "").strip()[-400:]
-                job.error = f"流水线退出码 {code}：{stderr or '（无输出）'}"
+                    on_log(text)
+                except Exception:  # noqa: BLE001
+                    logger.exception("nanami_cover: on_log 回调出错")
+
+        try:
+            job_id = self._submit_to_worker(python, root, cfg, request, job, log_line)
+            if job_id is None:
+                raise RuntimeError(job.error or "没能把任务交给常驻进程")
+            self._read_job_output(job_id, job, log_line, deadline)
         except subprocess.TimeoutExpired:
             job.error = f"超时（>{int(cfg.timeout)}s）"
-            proc.kill()
+            self._kill_worker()
         except Exception as exc:  # noqa: BLE001
-            job.error = f"{type(exc).__name__}: {exc}"
-        finally:
-            try:
-                proc.kill()
-            except Exception:  # noqa: BLE001
-                pass
+            job.error = job.error or f"{type(exc).__name__}: {exc}"
         self._finish(job, on_done)
+
+    # ── 常驻 worker ────────────────────────────────────────────────────
+    def _submit_to_worker(self, python: Path, root: Path, cfg: CoverSettings, request: dict,
+                          job: CoverJob, log_line: Callable[[str], None]) -> int | None:
+        """把请求写进常驻进程；连不上就重起一个。返回这次的请求号。"""
+        with self._worker_lock:
+            for attempt in (1, 2):
+                proc = self._ensure_worker(python, root, cfg, log_line)
+                self._seq += 1
+                job_id = self._seq
+                try:
+                    assert proc.stdin is not None
+                    proc.stdin.write(json.dumps({"op": "cover", "id": job_id, "request": request},
+                                                ensure_ascii=False) + "\n")
+                    proc.stdin.flush()
+                    return job_id
+                except (BrokenPipeError, OSError) as exc:
+                    # 常驻进程在两次任务之间悄悄死了：这一首重起一个再发一次
+                    logger.warning("nanami_cover: 常驻进程不在了（%s），重起一个重试", exc)
+                    self._kill_worker()
+                    if attempt == 2:
+                        raise RuntimeError(f"常驻进程起不来或写不进去：{exc}") from exc
+        return None
+
+    def _ensure_worker(self, python: Path, root: Path, cfg: CoverSettings,
+                       log_line: Callable[[str], None]) -> subprocess.Popen:
+        cache = None
+        if cfg.conversion_engine == "svc":
+            svc_root = svc.rooted_path(cfg.app_root, svc.INSTALL_ROOT) if cfg.app_root else svc.INSTALL_ROOT
+            cache = svc.resolve_svc_cache(cfg.svc_cache_dir, svc_root)
+        key = (python, root, cfg.conversion_engine, cache)
+        proc = self._worker
+        if proc is not None and proc.poll() is None and self._worker_key == key:
+            return proc
+        if proc is not None:
+            self._kill_worker()
+        logger.info("nanami_cover: 起常驻重活进程（%s）", python)
+        started = time.time()
+        env = svc.python_environment(python, root)
+        if cache is not None:
+            env.update(svc.cache_environment(cache))
+        proc = subprocess.Popen(
+            [str(python), str(self._script), "--app-root", str(root), "--serve", "--engine", cfg.conversion_engine],
+            cwd=str(root), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", bufsize=1, env=env,
+            **_no_window(),
+        )
+        self._worker = proc
+        self._worker_key = key
+        self._lines = queue.Queue()
+        self._start_reader(proc)
+        self._start_stderr_drain(proc)
+        # 等 ready：说明路径、cwd、协议都通了（import 是之后在后台预热的）。
+        # 中途要是先冒出别的行（比如某个库的欢迎语），当日志记下来继续等。
+        deadline = time.time() + 300
+        while True:
+            try:
+                first = self._lines.get(timeout=max(0.5, deadline - time.time()))
+            except queue.Empty:
+                self._kill_worker()
+                raise RuntimeError("常驻进程 300 秒都没回话") from None
+            if first is None:
+                self._kill_worker()
+                raise RuntimeError("常驻进程起来就退出了（看日志里的 worker stderr）")
+            text = first.strip()
+            if not text:
+                continue
+            try:
+                payload = json.loads(text)
+            except ValueError:
+                payload = {}
+            if str(payload.get("type") or "") == "ready":
+                logger.info("nanami_cover: 常驻进程就绪（pid=%s，进程内推理=%s，%.1fs）",
+                            payload.get("pid"), payload.get("inproc"), time.time() - started)
+                return proc
+            log_line(text)
+            if time.time() > deadline:
+                self._kill_worker()
+                raise RuntimeError("常驻进程一直没发 ready")
+
+    def _start_reader(self, proc: subprocess.Popen) -> None:
+        """专用线程读 stdout：主线程按 deadline 取，不会被 readline 卡死。"""
+        lines = self._lines
+
+        def pump() -> None:
+            assert proc.stdout is not None
+            try:
+                for raw in proc.stdout:
+                    lines.put(raw)
+            except Exception:  # noqa: BLE001
+                logger.debug("nanami_cover: 读常驻进程输出失败", exc_info=True)
+            finally:
+                lines.put(None)   # EOF：进程没了
+
+        threading.Thread(target=pump, name="nanami-worker-reader", daemon=True).start()
+
+    def _start_stderr_drain(self, proc: subprocess.Popen) -> None:
+        """stderr 必须有人读：audio-separator 的 tqdm 刷的是 stderr，
+        64 KB 管道灌满会把子进程卡死在 write 上（以前踩过）。"""
+        def drain() -> None:
+            assert proc.stderr is not None
+            try:
+                for raw in proc.stderr:
+                    line = raw.rstrip("\r\n")
+                    if not line.strip():
+                        continue
+                    # 进度条一行能刷几百次，只留"有信息量"的
+                    if "%|" in line or "\r" in line:
+                        continue
+                    logger.info("nanami_cover(worker): %s", line[-400:])
+            except Exception:  # noqa: BLE001
+                logger.debug("nanami_cover: 读常驻进程 stderr 失败", exc_info=True)
+
+        threading.Thread(target=drain, name="nanami-worker-stderr", daemon=True).start()
+
+    def _read_job_output(self, job_id: int, job: CoverJob, log_line: Callable[[str], None],
+                         deadline: float) -> None:
+        """收这一首的输出，直到 done / error / 进程死掉 / 超时。"""
+        while True:
+            remain = deadline - time.time()
+            if remain <= 0:
+                self._kill_worker()
+                raise subprocess.TimeoutExpired("runner", 0)
+            try:
+                raw = self._lines.get(timeout=min(1.0, max(0.1, remain)))
+            except queue.Empty:
+                if self._worker is not None and self._worker.poll() is not None:
+                    job.error = f"流水线进程退出（退出码 {self._worker.returncode}）"
+                    self._kill_worker()
+                    return
+                continue
+            if raw is None:
+                code = self._worker.returncode if self._worker is not None else "?"
+                job.error = job.error or f"流水线进程退出（退出码 {code}）"
+                self._kill_worker()
+                return
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                payload = json.loads(line)
+            except ValueError:
+                log_line(line)
+                continue
+            if not isinstance(payload, dict):
+                continue
+            owner = payload.get("id")
+            kind = str(payload.get("type") or "")
+            if owner != "" and owner is not None and owner != job_id:
+                # 别的任务的尾巴 / 预热线程的话：记一笔就好，别混进这一首
+                if kind == "log":
+                    logger.info("nanami_cover(worker): %s", str(payload.get("text") or "")[:200])
+                continue
+            if kind == "log":
+                log_line(str(payload.get("text") or ""))
+            elif kind == "done":
+                job.final = str(payload.get("final") or "")
+                job.job_dir = str(payload.get("job_dir") or "")
+                return
+            elif kind == "error":
+                job.error = str(payload.get("message") or "未知错误")
+                return
+
+    def _kill_worker(self) -> None:
+        proc = self._worker
+        self._worker = None
+        self._worker_key = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None and not proc.stdin.closed:
+                proc.stdin.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+        logger.info("nanami_cover: 常驻重活进程已停")
+
+    def stop(self) -> None:
+        """插件卸载/会话结束时可调：把常驻进程收掉。"""
+        with self._worker_lock:
+            self._kill_worker()
 
     def _finish(self, job: CoverJob, on_done: Callable[[CoverJob], None]) -> None:
         # 无论如何先把闸门松开：早先 runner 里漏了 import threading 崩过一次，
