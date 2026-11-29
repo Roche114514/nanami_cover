@@ -67,6 +67,48 @@ def resolve_svc_python(configured, app_root):
     return Path(sys.executable)
 
 
+def discover_gpt_sovits_dirs(app_root=None):
+    """Locate configured or bundled GPT-SoVITS installations without importing host modules."""
+    base = Path(app_root).resolve() if app_root else INSTALL_ROOT
+    found = []
+    seen = set()
+
+    def add(candidate):
+        try:
+            resolved = Path(candidate).expanduser().resolve()
+        except OSError:
+            return
+        key = str(resolved).casefold()
+        if key not in seen and resolved.is_dir():
+            seen.add(key)
+            found.append(resolved)
+
+    api_yaml = base / "data" / "config" / "api.yaml"
+    if api_yaml.is_file():
+        try:
+            for line in api_yaml.read_text(encoding="utf-8", errors="ignore").splitlines():
+                m = re.match(r"^\s*gpt_sovits_api_path\s*:\s*(.+?)\s*$", line)
+                if m:
+                    raw = m.group(1).strip().strip("'\"")
+                    if raw:
+                        p = Path(raw).expanduser()
+                        add(p if p.is_absolute() else base / p)
+        except OSError:
+            pass
+
+    bundles_root = base / "data" / "tts_bundles" / "installed"
+    if bundles_root.is_dir():
+        for key in ("gpt_sovits_v2pro", "gpt_sovits_nvidia50"):
+            bdir = bundles_root / key
+            if not bdir.is_dir():
+                continue
+            subs = [x for x in bdir.iterdir() if not x.name.startswith(".")]
+            target = subs[0] if len(subs) == 1 and subs[0].is_dir() else bdir
+            if (target / "api_v2.py").is_file() or (target / "GPT_SoVITS").is_dir():
+                add(target)
+    return found
+
+
 def resolve_ffmpeg(python=None, app_root=None):
     exe_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
     env_ff = os.environ.get("SVC_FFMPEG", "").strip()
@@ -84,6 +126,8 @@ def resolve_ffmpeg(python=None, app_root=None):
         INSTALL_ROOT / MODEL_ROOT / "svc_venv",
         INSTALL_ROOT / "runtime",
     ))
+    for gsv in discover_gpt_sovits_dirs(base):
+        roots.extend((gsv / "runtime", gsv))
     for folder in roots:
         candidate = folder / exe_name
         if candidate.is_file():
@@ -248,6 +292,11 @@ def _ref_candidates(app_root):
         limit = 3 if directory.parent.name == "speech" else len(clips)
         for path in clips[:limit]:
             yield path, directory.name
+    for gsv in discover_gpt_sovits_dirs(root):
+        refs_dir = gsv / "refs"
+        if refs_dir.is_dir():
+            for path in _wav_files(refs_dir)[:5]:
+                yield path, "GPT-SoVITS"
 
 
 def _wave_info(path):

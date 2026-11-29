@@ -896,8 +896,11 @@ function buildProbePanel() {
       desc.textContent = "正在通过 ModelScope 国内高速通道拉取并部署所需资产，请在上方实时队列查看进度、网速与 ETA。";
     } else if (Number(setup.missing_count) > 0) {
       const sizeText = Number(setup.missing_bytes) > 0 ? ("（约 " + fmtBytes(setup.missing_bytes) + "）") : "";
+      const gsvNote = (setup.gpt_sovits && setup.gpt_sovits.found && setup.gpt_sovits.summary)
+        ? (" " + setup.gpt_sovits.summary + "。")
+        : "";
       title.textContent = "零基础一键配置 SVC 翻唱环境";
-      desc.textContent = "检测到尚缺 " + setup.missing_count + " 项" + sizeText + "，点击右侧按钮自动从国内魔搭高速下载、SHA-256 校验、绿色解压到 data/models/nanami_cover/ 并自动合成默认参考干声。";
+      desc.textContent = "检测到尚缺 " + setup.missing_count + " 项" + sizeText + "，点击右侧按钮将先检测并复用已有兼容文件，再从国内魔搭高速下载剩余项、SHA-256 校验、绿色解压到 data/models/nanami_cover/ 并自动合成默认参考干声。" + gsvNote;
     } else {
       title.textContent = "核心运行环境已就绪，还差参考干声";
       desc.textContent = "请在下方「换声引擎与音色」选择或一键合成一条 6-12 秒角色参考干声即可开唱。";

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -146,6 +147,214 @@ _DEFAULT_MANIFEST: dict[str, Any] = {
 
 _MANIFEST_CACHE: tuple[float, dict[str, Any]] | None = None
 _MANIFEST_LOCK = threading.Lock()
+_SHA_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def _cached_sha256(path: Path) -> str:
+    try:
+        st = path.stat()
+    except OSError:
+        return ""
+    key = (str(path), st.st_size, st.st_mtime_ns)
+    hit = _SHA_CACHE.get(key)
+    if hit is not None:
+        return hit
+    h = hashlib.sha256()
+    try:
+        with path.open("rb") as stream:
+            while chunk := stream.read(2 * 1024 * 1024):
+                h.update(chunk)
+    except OSError:
+        return ""
+    digest = h.hexdigest().lower()
+    _SHA_CACHE[key] = digest
+    return digest
+
+
+def _link_or_copy(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        return
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def scan_gpt_sovits_reusable(
+    app_root: Path,
+    manifest: dict[str, Any],
+    required_sep_models: list[str],
+) -> dict[str, Any]:
+    """Scan installed GPT-SoVITS folders for strictly SHA-256 compatible reusable assets."""
+    gsv_dirs = svc.discover_gpt_sovits_dirs(app_root)
+    if not gsv_dirs:
+        return {
+            "found": False,
+            "dirs": [],
+            "reusable_weights": [],
+            "reusable_sep": [],
+            "reusable_bytes": 0,
+            "ffmpeg": "",
+            "ref_count": 0,
+            "incompatible": [],
+            "summary": "",
+        }
+
+    # Build lookup maps for wanted files
+    weight_targets: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+    for group in manifest.get("weights", ()):
+        for fmeta in group.get("files", ()):
+            weight_targets.setdefault(str(fmeta["filename"]).casefold(), []).append((group, fmeta))
+
+    sep_wanted_files: dict[str, tuple[str, str]] = {}
+    for model in required_sep_models:
+        sha = str(downloads._CATALOG_SHA256.get(model) or "").lower()
+        if sha:
+            sep_wanted_files[model.casefold()] = (model, sha)
+        for asset_name, _urls in downloads.resolve_model_files(model):
+            asha = str(downloads._CATALOG_SHA256.get(asset_name) or "").lower()
+            if asha:
+                sep_wanted_files[asset_name.casefold()] = (asset_name, asha)
+
+    matched_weights: dict[tuple[str, str], dict[str, Any]] = {}
+    matched_sep: dict[str, dict[str, Any]] = {}
+    incompatible: list[str] = []
+    ffmpeg_found = ""
+    ref_count = 0
+
+    for gsv in gsv_dirs:
+        ff = gsv / "runtime" / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+        if not ffmpeg_found and ff.is_file():
+            ffmpeg_found = str(ff)
+        refs_dir = gsv / "refs"
+        if refs_dir.is_dir():
+            ref_count += len([p for p in refs_dir.glob("*") if p.is_file() and p.suffix.lower() == ".wav"])
+
+        # Only scan model/weights folders (never crawl runtime/Lib/site-packages)
+        search_dirs = [
+            gsv / "tools" / "uvr5" / "uvr5_weights",
+            gsv / "GPT_SoVITS" / "pretrained_models",
+            gsv / "data" / "models" / "uvr_models",
+        ]
+        for sdir in search_dirs:
+            if not sdir.is_dir():
+                continue
+            for cand in sdir.rglob("*"):
+                if not cand.is_file():
+                    continue
+                low = cand.name.casefold()
+                if low in weight_targets:
+                    try:
+                        csize = cand.stat().st_size
+                    except OSError:
+                        continue
+                    for group, fmeta in weight_targets[low]:
+                        key = (group["group"], fmeta["filename"])
+                        if key in matched_weights:
+                            continue
+                        exp_size = int(fmeta.get("size") or 0)
+                        exp_sha = str(fmeta.get("sha256") or "").lower()
+                        if exp_size and csize != exp_size:
+                            incompatible.append(f"{cand.name}（规格不同，已跳过）")
+                            continue
+                        if exp_sha and _cached_sha256(cand) == exp_sha:
+                            matched_weights[key] = {
+                                "group": group["group"],
+                                "repo": group["repo"],
+                                "revision": group["revision"],
+                                "filename": fmeta["filename"],
+                                "src": str(cand),
+                                "size": csize,
+                            }
+                if low in sep_wanted_files and low not in matched_sep:
+                    canonical, exp_sha = sep_wanted_files[low]
+                    if _cached_sha256(cand) == exp_sha:
+                        matched_sep[low] = {
+                            "filename": canonical,
+                            "src": str(cand),
+                            "size": cand.stat().st_size,
+                        }
+                    else:
+                        incompatible.append(f"{cand.name}（版本/量化不同，已跳过）")
+
+    reusable_weights = list(matched_weights.values())
+    reusable_sep = list(matched_sep.values())
+    reusable_bytes = sum(x["size"] for x in reusable_weights) + sum(x["size"] for x in reusable_sep)
+    incompatible = list(dict.fromkeys(incompatible))
+
+    parts = []
+    if reusable_weights or reusable_sep:
+        parts.append(f"可复用 {len(reusable_weights) + len(reusable_sep)} 个模型文件（省 {reusable_bytes / 1024**2:.0f} MB）")
+    if ffmpeg_found:
+        parts.append("可复用自带 FFmpeg")
+    if ref_count:
+        parts.append(f"发现 {ref_count} 段参考音频")
+    if not parts:
+        summary = f"已检测 GPT-SoVITS（{gsv_dirs[0].name}），未发现与 SVC 44.1 kHz 完全兼容的权重"
+    else:
+        summary = f"已检测 GPT-SoVITS（{gsv_dirs[0].name}）：" + "、".join(parts)
+
+    return {
+        "found": True,
+        "dirs": [str(d) for d in gsv_dirs],
+        "reusable_weights": reusable_weights,
+        "reusable_sep": reusable_sep,
+        "reusable_bytes": reusable_bytes,
+        "ffmpeg": ffmpeg_found,
+        "ref_count": ref_count,
+        "incompatible": incompatible,
+        "summary": summary,
+    }
+
+
+def import_reusable_from_gpt_sovits(
+    app_root: Path,
+    cache_dir: Path,
+    uvr_model_dir: Path,
+    manifest: dict[str, Any],
+    required_sep_models: list[str],
+) -> dict[str, Any]:
+    """Hardlink/copy SHA-256 verified files from GPT-SoVITS before downloading."""
+    scan = scan_gpt_sovits_reusable(app_root, manifest, required_sep_models)
+    imported_files: list[str] = []
+    saved_bytes = 0
+    touched_groups: set[str] = set()
+
+    for item in scan["reusable_weights"]:
+        repo_dir = cache_dir / "hf" / "hub" / ("models--" + item["repo"].replace("/", "--"))
+        dst = repo_dir / "snapshots" / item["revision"] / item["filename"]
+        if not dst.is_file() or dst.stat().st_size != item["size"]:
+            try:
+                _link_or_copy(Path(item["src"]), dst)
+                imported_files.append(item["filename"])
+                saved_bytes += int(item["size"])
+                touched_groups.add(item["group"])
+            except OSError as exc:
+                logger.warning("nanami_cover: 复用 GPT-SoVITS 权重失败 %s：%s", item["filename"], exc)
+
+    # Write refs/main for any group whose files are now all present
+    for group in manifest.get("weights", ()):
+        if group["group"] not in touched_groups:
+            continue
+        repo_dir = cache_dir / "hf" / "hub" / ("models--" + group["repo"].replace("/", "--"))
+        snap_dir = repo_dir / "snapshots" / group["revision"]
+        if all((snap_dir / f["filename"]).is_file() for f in group.get("files", ())):
+            refs_file = repo_dir / "refs" / "main"
+            refs_file.parent.mkdir(parents=True, exist_ok=True)
+            refs_file.write_text(group["revision"], encoding="utf-8")
+
+    for item in scan["reusable_sep"]:
+        dst = uvr_model_dir / item["filename"]
+        if not dst.is_file() or dst.stat().st_size != item["size"]:
+            try:
+                _link_or_copy(Path(item["src"]), dst)
+                imported_files.append(item["filename"])
+                saved_bytes += int(item["size"])
+            except OSError as exc:
+                logger.warning("nanami_cover: 复用 GPT-SoVITS 分离模型失败 %s：%s", item["filename"], exc)
+
+    return {"imported": imported_files, "saved_bytes": saved_bytes, "scan": scan}
 
 
 def is_setup_task(task_id: str) -> bool:
@@ -265,6 +474,7 @@ def inspect_setup(
 
     gpu = probe.get("gpu") or svc.probe_gpu()
     disk = svc.disk_status(base_dir)
+    gsv_scan = scan_gpt_sovits_reusable(app_root, manifest, required_sep)
 
     missing_bytes = 0
     missing_labels: list[str] = []
@@ -380,6 +590,7 @@ def inspect_setup(
         "can_auto_ref": can_auto_ref,
         "default_ref_source": default_ref_source,
         "repo_id": MODELSCOPE_SVC_REPO,
+        "gpt_sovits": gsv_scan,
         "probe": probe,
         "checks": checks,
     }
@@ -553,11 +764,22 @@ def start_setup(
         }
 
     manifest = get_manifest(allow_remote=True)
-    status = inspect_setup(cfg, app_root, model_dirs, model_state_fn=model_state_fn)
     started: list[str] = []
     notes: list[str] = []
 
     target_task = str(task_id or "").strip()
+    if not target_task and scope in ("all", "weights", "models"):
+        sep_model = str(getattr(cfg, "separator_model", "") or "").strip() or DEFAULT_SEP_MODEL
+        dereverb_model = str(getattr(cfg, "dereverb_model", "") or "").strip() or DEFAULT_DEREVERB_MODEL
+        required_sep = [m for m in dict.fromkeys((sep_model, dereverb_model)) if m]
+        uvr_dir = Path(model_dirs[0]) if model_dirs else (app_root / "data" / "models" / "uvr_models")
+        reused = import_reusable_from_gpt_sovits(app_root, cache_dir, uvr_dir, manifest, required_sep)
+        if reused["imported"]:
+            notes.append(
+                f"已从 GPT-SoVITS 复用 {len(reused['imported'])} 个兼容文件（省 {reused['saved_bytes'] / 1024**2:.0f} MB）"
+            )
+
+    status = inspect_setup(cfg, app_root, model_dirs, model_state_fn=model_state_fn)
     if target_task:
         if target_task == RUNTIME_TASK_ID:
             if _start_runtime_task(app_root, manifest, save_ref=save_ref, on_ready=on_runtime_ready):
