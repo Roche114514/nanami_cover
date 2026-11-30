@@ -6,11 +6,15 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import wave
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 
 DEFAULT_STEPS = 30
@@ -33,6 +37,40 @@ CHECKPOINTS = {
     WHISPER_MODEL: ("config.json", "preprocessor_config.json", ("model.safetensors", "pytorch_model.bin")),
 }
 
+_PROBE_LOCK = threading.RLock()
+_GPU_CACHE = None
+_PYTHON_CACHE = {}
+_GSV_DIRS_CACHE = {}
+_CHECKPOINT_CACHE = {}
+_REF_LOCK = threading.RLock()
+_WAVE_CACHE = {}
+_CHARACTERS_CACHE = {}
+_REF_CATALOG_CACHE = {}
+
+
+def _stat_signature(path):
+    try:
+        st = os.stat(path)
+        return st.st_mode, st.st_size, st.st_mtime_ns
+    except OSError:
+        return None
+
+
+def invalidate_probe_cache():
+    global _GPU_CACHE
+    with _PROBE_LOCK:
+        _GPU_CACHE = None
+        _PYTHON_CACHE.clear()
+        _GSV_DIRS_CACHE.clear()
+        _CHECKPOINT_CACHE.clear()
+
+
+def invalidate_ref_cache():
+    with _REF_LOCK:
+        _WAVE_CACHE.clear()
+        _CHARACTERS_CACHE.clear()
+        _REF_CATALOG_CACHE.clear()
+
 
 def rooted_path(value, app_root):
     return (Path(app_root) / Path(str(value).strip()).expanduser()).resolve()
@@ -47,33 +85,48 @@ def display_path(path, app_root):
 
 
 def resolve_svc_python(configured, app_root):
+    app_root = Path(app_root)
     suffix = Path("Scripts/python.exe") if os.name == "nt" else Path("bin/python")
     direct = Path("python.exe") if os.name == "nt" else Path("bin/python")
     candidates = (
-        configured,
-        MODEL_ROOT / "svc_venv" / direct,
-        MODEL_ROOT / "svc_venv" / suffix,
-        TEST_ROOT / "venv" / suffix,
+        rooted_path(configured, app_root) if configured else None,
+        app_root / MODEL_ROOT / "svc_venv" / direct,
+        app_root / MODEL_ROOT / "svc_venv" / suffix,
+        app_root / TEST_ROOT / "venv" / suffix,
     )
-    for item in candidates:
-        if item:
-            candidate = rooted_path(item, app_root)
-            if candidate.is_file():
-                if os.name == "nt" and candidate == rooted_path(TEST_ROOT / "venv" / suffix, app_root):
-                    portable = rooted_path(TEST_ROOT / "cache/tmp/python311_v2/python.exe", app_root)
-                    if portable.is_file() and not _venv_base_available(candidate):
-                        return portable
-                return candidate
+    legacy = candidates[-1]
+    for candidate in candidates:
+        if candidate and candidate.is_file():
+            resolved = candidate.resolve()
+            if os.name == "nt" and (candidate == legacy or (legacy.is_file() and resolved == legacy.resolve())):
+                portable = app_root / TEST_ROOT / "cache/tmp/python311_v2/python.exe"
+                if portable.is_file() and not _venv_base_available(resolved):
+                    return portable.resolve()
+            return resolved
     return Path(sys.executable)
 
 
-def discover_gpt_sovits_dirs(app_root=None):
+def discover_gpt_sovits_dirs(app_root=None, *, force=False):
     """Locate configured or bundled GPT-SoVITS installations without importing host modules."""
-    base = Path(app_root).resolve() if app_root else INSTALL_ROOT
+    base = Path(os.path.abspath(app_root)) if app_root else INSTALL_ROOT
+    with _PROBE_LOCK:
+        cached = _GSV_DIRS_CACHE.get(base)
+        if not force and cached and all(_stat_signature(p) == sig for p, sig in cached[0].items()):
+            return list(cached[1])
+        watched = {}
+        found = _discover_gpt_sovits_dirs(base, watched)
+        _GSV_DIRS_CACHE[base] = watched, found
+        return list(found)
+
+
+def _discover_gpt_sovits_dirs(base, watched):
     found = []
     seen = set()
 
     def add(candidate):
+        watched[candidate] = sig = _stat_signature(candidate)
+        if not sig or not stat.S_ISDIR(sig[0]):
+            return
         try:
             resolved = Path(candidate).expanduser().resolve()
         except OSError:
@@ -84,7 +137,8 @@ def discover_gpt_sovits_dirs(app_root=None):
             found.append(resolved)
 
     api_yaml = base / "data" / "config" / "api.yaml"
-    if api_yaml.is_file():
+    watched[api_yaml] = _stat_signature(api_yaml)
+    if watched[api_yaml]:
         try:
             for line in api_yaml.read_text(encoding="utf-8", errors="ignore").splitlines():
                 m = re.match(r"^\s*gpt_sovits_api_path\s*:\s*(.+?)\s*$", line)
@@ -97,13 +151,16 @@ def discover_gpt_sovits_dirs(app_root=None):
             pass
 
     bundles_root = base / "data" / "tts_bundles" / "installed"
+    watched[bundles_root] = _stat_signature(bundles_root)
     if bundles_root.is_dir():
         for key in ("gpt_sovits_v2pro", "gpt_sovits_nvidia50"):
             bdir = bundles_root / key
+            watched[bdir] = _stat_signature(bdir)
             if not bdir.is_dir():
                 continue
             subs = [x for x in bdir.iterdir() if not x.name.startswith(".")]
             target = subs[0] if len(subs) == 1 and subs[0].is_dir() else bdir
+            watched[target] = _stat_signature(target)
             if (target / "api_v2.py").is_file() or (target / "GPT_SoVITS").is_dir():
                 add(target)
     return found
@@ -116,9 +173,9 @@ def resolve_ffmpeg(python=None, app_root=None):
         return str(Path(env_ff).resolve())
     roots = []
     if python:
-        p = Path(python).resolve()
+        p = Path(python)
         roots.extend((p.parent, p.parent.parent))
-    base = Path(app_root).resolve() if app_root else INSTALL_ROOT
+    base = Path(os.path.abspath(app_root)) if app_root else INSTALL_ROOT
     roots.extend((
         base / MODEL_ROOT / "svc_venv",
         base / MODEL_ROOT / "svc_venv" / "Scripts",
@@ -126,12 +183,15 @@ def resolve_ffmpeg(python=None, app_root=None):
         INSTALL_ROOT / MODEL_ROOT / "svc_venv",
         INSTALL_ROOT / "runtime",
     ))
-    for gsv in discover_gpt_sovits_dirs(base):
-        roots.extend((gsv / "runtime", gsv))
-    for folder in roots:
+    for folder in dict.fromkeys(roots):
         candidate = folder / exe_name
         if candidate.is_file():
             return str(candidate.resolve())
+    for gsv in discover_gpt_sovits_dirs(base):
+        for folder in (gsv / "runtime", gsv):
+            candidate = folder / exe_name
+            if candidate.is_file():
+                return str(candidate.resolve())
     return shutil.which("ffmpeg") or ""
 
 
@@ -171,16 +231,17 @@ def python_environment(python, app_root):
 
 
 def resolve_svc_repo(configured, app_root):
-    for item in (configured, MODEL_ROOT / "seed-vc", TEST_ROOT / "seed-vc"):
-        if item:
-            candidate = rooted_path(item, app_root)
-            if (candidate / "inference.py").is_file():
-                return candidate
+    app_root = Path(app_root)
+    candidates = (rooted_path(configured, app_root) if configured else None,
+                  app_root / MODEL_ROOT / "seed-vc", app_root / TEST_ROOT / "seed-vc")
+    for candidate in candidates:
+        if candidate and (candidate / "inference.py").is_file():
+            return candidate.resolve()
     return None
 
 
 def _drive_free_gb(path):
-    probe = Path(path).resolve()
+    probe = Path(path)
     while not probe.exists() and probe != probe.parent:
         probe = probe.parent
     try:
@@ -190,7 +251,7 @@ def _drive_free_gb(path):
 
 
 def _cache_drive_allowed(path):
-    target = Path(path).resolve()
+    target = Path(path)
     if os.name != "nt" or target.drive.casefold() != "c:":
         return True
     # Allow C: on machines with plenty of free space, while still protecting low-space C: drives.
@@ -203,9 +264,11 @@ def resolve_svc_cache(configured, app_root):
         if _cache_drive_allowed(candidate) and (not candidate.exists() or candidate.is_dir()):
             return candidate
     for item in (MODEL_ROOT / "svc_cache", TEST_ROOT / "cache"):
-        candidate = rooted_path(item, app_root)
-        if _cache_drive_allowed(candidate) and candidate.is_dir():
-            return candidate
+        candidate = Path(app_root) / item
+        if candidate.is_dir():
+            candidate = candidate.resolve()
+            if _cache_drive_allowed(candidate):
+                return candidate
     path = rooted_path(MODEL_ROOT / "svc_cache", app_root)
     return path if _cache_drive_allowed(path) else rooted_path(MODEL_ROOT / "svc_cache", INSTALL_ROOT)
 
@@ -232,6 +295,13 @@ def cache_environment(cache_dir):
             "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1"}
 
 
+def _snapshot_ready(folder, files):
+    return all(any(
+        (sig := _stat_signature(folder / name)) and stat.S_ISREG(sig[0]) and sig[1] > 0
+        for name in ((file,) if isinstance(file, str) else file)
+    ) for file in files)
+
+
 def cached_snapshot(repo, cache_dir, model, files):
     """Read both production and legacy Seed-VC caches without copying weights."""
     cache_dir = Path(cache_dir)
@@ -239,25 +309,42 @@ def cached_snapshot(repo, cache_dir, model, files):
     if repo:
         repo_path = Path(repo)
         roots.extend((repo_path / "checkpoints", repo_path / "checkpoints" / "hf_cache"))
-    for root in roots:
+    for root in dict.fromkeys(roots):
         model_dir = root / ("models--" + model.replace("/", "--"))
+        if not model_dir.is_dir():
+            continue
         snapshots = model_dir / "snapshots"
-        preferred = []
+        preferred = None
         try:
             revision = (model_dir / "refs" / "main").read_text(encoding="utf-8").strip()
             if re.fullmatch(r"[a-f0-9]{40}", revision):
-                preferred = [snapshots / revision]
+                preferred = snapshots / revision
+                if _snapshot_ready(preferred, files):
+                    return preferred
         except OSError:
             pass
-        for folder in [*preferred, *sorted(snapshots.glob("*"), reverse=True)]:
-            if all(any((folder / name).is_file() and (folder / name).stat().st_size > 0
-                       for name in ((file,) if isinstance(file, str) else file)) for file in files):
+        for folder in sorted(snapshots.glob("*"), reverse=True):
+            if folder != preferred and _snapshot_ready(folder, files):
                 return folder
     return None
 
 
-def missing_checkpoints(repo, cache_dir):
-    return [model for model, files in CHECKPOINTS.items() if not cached_snapshot(repo, cache_dir, model, files)]
+def missing_checkpoints(repo, cache_dir, *, force=False):
+    missing = []
+    with _PROBE_LOCK:
+        for model, files in CHECKPOINTS.items():
+            key = repo, cache_dir, model
+            folder = _CHECKPOINT_CACHE.get(key)
+            # A previously usable snapshot still counts even if refs/main now points elsewhere.
+            if not force and folder is not None and _snapshot_ready(folder, files):
+                continue
+            folder = cached_snapshot(repo, cache_dir, model, files)
+            if folder is None:
+                _CHECKPOINT_CACHE.pop(key, None)
+                missing.append(model)
+            else:
+                _CHECKPOINT_CACHE[key] = folder
+    return missing
 
 
 def _wav_files(directory):
@@ -265,41 +352,28 @@ def _wav_files(directory):
                   key=lambda p: (p.name.lower() != "ref.wav", p.name.lower()))
 
 
-def _source_dirs(app_root):
-    root = Path(app_root)
-    for folder in (root / "data" / "speech", root / "data" / "models"):
-        for directory in sorted(folder.glob("*")):
-            if directory.is_dir():
-                clips = _wav_files(directory)
-                if clips:
-                    yield directory, clips
-
-
-def list_ref_source_dirs(app_root):
-    return [
+def _ref_sources(source_dirs, app_root):
+    return tuple(
         {"value": display_path(directory, app_root),
-         "label": f"{directory.name} · {'语音' if directory.parent.name == 'speech' else '模型音色'}（{len(clips)} 段）"}
-        for directory, clips in _source_dirs(app_root)
-    ]
+         "label": f"{directory.name} | {'语音' if directory.parent.name == 'speech' else '模型音色'}（{len(clips)} 段）"}
+        for directory, clips in source_dirs.items() if clips
+    )
 
 
-def _ref_candidates(app_root):
-    root = Path(app_root)
-    for directory in (root / REF_ROOT, root / TEST_ROOT / "refs"):
-        for path in _wav_files(directory):
+def _ref_candidates(source_dirs, generated_dirs, gsv_refs):
+    for clips in generated_dirs.values():
+        for path in clips:
             yield path, "参考音色"
-    for directory, clips in _source_dirs(root):
+    for directory, clips in source_dirs.items():
         limit = 3 if directory.parent.name == "speech" else len(clips)
         for path in clips[:limit]:
             yield path, directory.name
-    for gsv in discover_gpt_sovits_dirs(root):
-        refs_dir = gsv / "refs"
-        if refs_dir.is_dir():
-            for path in _wav_files(refs_dir)[:5]:
-                yield path, "GPT-SoVITS"
+    for clips in gsv_refs.values():
+        for path in clips[:5]:
+            yield path, "GPT-SoVITS"
 
 
-def _wave_info(path):
+def _read_wave_info(path):
     try:
         with wave.open(str(path), "rb") as stream:
             return stream.getnframes(), stream.getframerate(), stream.getnchannels(), stream.getsampwidth()
@@ -307,48 +381,84 @@ def _wave_info(path):
         return 0, 0, 0, 0
 
 
+def _wave_metadata(path, signature):
+    if not signature or not stat.S_ISREG(signature[0]):
+        return (0, 0, 0, 0), (False, 0.0)
+    key = signature[1:]  # size, mtime_ns
+    with _REF_LOCK:
+        cached = _WAVE_CACHE.get(path)
+        if cached and cached[0] == key:
+            return cached[1]
+        info = _read_wave_info(path)
+        frames, rate, _, _ = info
+        status = (False, 0.0)
+        if frames and rate:
+            status = (True, frames / rate)
+        elif signature[1] > 44:
+            try:
+                with path.open("rb") as stream:
+                    header = stream.read(12)
+                status = (header[:4] in (b"RIFF", b"RF64") and header[8:] == b"WAVE", 0.0)
+            except OSError:
+                pass
+        details = info, status
+        _WAVE_CACHE[path] = key, details
+        return details
+
+
+def _wave_info(path):
+    path = Path(path).resolve()
+    return _wave_metadata(path, _stat_signature(path))[0]
+
+
 def _ref_status(path):
-    frames, rate, _, _ = _wave_info(path)
-    if frames and rate:
-        return True, frames / rate
-    try:
-        with Path(path).open("rb") as stream:
-            header = stream.read(12)
-        return (header[:4] in (b"RIFF", b"RF64") and header[8:] == b"WAVE"
-                and Path(path).stat().st_size > 44), 0.0
-    except OSError:
-        return False, 0.0
+    path = Path(path).resolve()
+    return _wave_metadata(path, _stat_signature(path))[1]
 
 
 CHARACTER_REF_PREFIX = "character:"
 
 
 def _load_characters_yaml(app_root):
-    path = Path(app_root) / "data" / "config" / "characters.yaml"
-    if not path.is_file():
-        return []
-    try:
-        import yaml
-        data = yaml.safe_load(path.read_text(encoding="utf-8", errors="ignore"))
-        return data if isinstance(data, list) else []
-    except Exception:
-        return []
+    return _character_config(Path(app_root).resolve())[1]
 
 
-def _audio_duration_key(path):
-    ok, dur = _ref_status(path)
-    if not ok:
-        return None
-    try:
-        size = path.stat().st_size
-    except OSError:
-        size = 0
-    return (dur, size)
+def _character_config(root):
+    path = root / "data" / "config" / "characters.yaml"
+    with _REF_LOCK:
+        signature = _stat_signature(path)
+        cached = _CHARACTERS_CACHE.get(path)
+        if cached and cached[0] == signature:
+            return cached
+        data, declared = [], {}
+        if signature:
+            try:
+                import yaml
+                loaded = yaml.safe_load(path.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(loaded, list):
+                    data = loaded
+            except Exception:
+                pass
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            paths = [item.get("refer_audio_path")]
+            paths.extend(sp.get("voice_path") for sp in (item.get("sprites") or ()) if isinstance(sp, dict))
+            for raw in paths:
+                value = str(raw or "").strip()
+                if value and value not in declared:
+                    declared[value] = rooted_path(value, root)
+        files = {path: path.parent for path in declared.values() if path.suffix.lower() == ".wav"}
+        directories = tuple(dict.fromkeys(
+            path.parent for path in declared.values() if path.parent.parent.name in ("speech", "models")
+        ))
+        cached = signature, data, declared, files, directories
+        _CHARACTERS_CACHE[path] = cached
+        return cached
 
 
-def list_character_refs(app_root):
+def _list_character_refs(characters, declared, source_dirs, generated_dirs, media_dirs, fingerprints, resolved_paths):
     """Aggregate each character's dry-vocal WAVs and pick the longest valid clip."""
-    root = Path(app_root).resolve()
     buckets = {}
     order = []
 
@@ -373,21 +483,20 @@ def list_character_refs(app_root):
         return b
 
     def add_wav(bucket, wav_path):
-        try:
-            resolved = Path(wav_path).resolve()
-        except OSError:
+        resolved = resolved_paths.get(wav_path)
+        if not resolved or resolved.suffix.lower() != ".wav":
             return
-        if not resolved.is_file() or resolved.suffix.lower() != ".wav":
-            return
-        bucket["files"][str(resolved).casefold()] = resolved
+        bucket["files"][str(resolved).casefold()] = (resolved, fingerprints[wav_path])
 
     def add_dir_wavs(bucket, directory):
-        if directory.is_dir():
-            for wav in _wav_files(directory):
-                add_wav(bucket, wav)
+        for wav in media_dirs.get(directory, ()):
+            add_wav(bucket, wav)
 
     # 1. Characters declared in data/config/characters.yaml
-    for item in _load_characters_yaml(root):
+    aliases_to_dirs = {}
+    for directory in source_dirs:
+        aliases_to_dirs.setdefault(directory.name.casefold(), []).append(directory)
+    for item in characters:
         if not isinstance(item, dict):
             continue
         name = str(item.get("name") or "").strip()
@@ -402,9 +511,9 @@ def list_character_refs(app_root):
             bucket["aliases"].add(prefix.casefold())
         ref_raw = str(item.get("refer_audio_path") or "").strip()
         if ref_raw:
-            ref_p = rooted_path(ref_raw, root)
+            ref_p = declared[ref_raw]
             add_wav(bucket, ref_p)
-            if ref_p.parent.is_dir() and ref_p.parent.parent.name in ("models", "speech"):
+            if ref_p.parent in media_dirs and ref_p.parent.parent.name in ("models", "speech"):
                 bucket["aliases"].add(ref_p.parent.name.casefold())
                 add_dir_wavs(bucket, ref_p.parent)
         seen_dirs = set()
@@ -414,24 +523,21 @@ def list_character_refs(app_root):
             vp = str(sp.get("voice_path") or "").strip()
             if not vp:
                 continue
-            vp_path = rooted_path(vp, root)
+            vp_path = declared[vp]
             add_wav(bucket, vp_path)
-            if vp_path.parent not in seen_dirs and vp_path.parent.is_dir():
+            if vp_path.parent not in seen_dirs and vp_path.parent in media_dirs:
                 seen_dirs.add(vp_path.parent)
                 if vp_path.parent.parent.name in ("speech", "models"):
                     bucket["aliases"].add(vp_path.parent.name.casefold())
                     add_dir_wavs(bucket, vp_path.parent)
         for alias in list(bucket["aliases"]):
-            for base_sub in ("data/speech", "data/models"):
-                folder = root / base_sub
-                if not folder.is_dir():
-                    continue
-                for child in folder.iterdir():
-                    if child.is_dir() and child.name.casefold() == alias:
-                        add_dir_wavs(bucket, child)
+            for child in aliases_to_dirs.get(alias, ()):
+                add_dir_wavs(bucket, child)
 
     # 2. Standalone folders under data/speech/* and data/models/* not listed in characters.yaml
-    for directory, clips in _source_dirs(root):
+    for directory, clips in source_dirs.items():
+        if not clips:
+            continue
         dlow = directory.name.casefold()
         matched = next((buckets[k] for k in order if dlow in buckets[k]["aliases"]), None)
         if matched is None:
@@ -441,10 +547,8 @@ def list_character_refs(app_root):
                 add_wav(matched, wav)
 
     # 3. Synthesized reference clips under data/nanami_cover/svc_refs and legacy tmp/svc_test/refs
-    for ref_dir in (root / REF_ROOT, root / TEST_ROOT / "refs"):
-        if not ref_dir.is_dir():
-            continue
-        for wav in _wav_files(ref_dir):
+    for clips in generated_dirs.values():
+        for wav in clips:
             stem_low = wav.stem.casefold()
             for k in order:
                 b = buckets[k]
@@ -456,10 +560,10 @@ def list_character_refs(app_root):
     for k in order:
         b = buckets[k]
         scored = []
-        for wav in b["files"].values():
-            score = _audio_duration_key(wav)
-            if score is not None:
-                scored.append((score, wav))
+        for wav, signature in b["files"].values():
+            _, (ok, duration) = _wave_metadata(wav, signature)
+            if ok:
+                scored.append(((duration, signature[1]), wav))
         if not scored:
             continue
         scored.sort(key=lambda item: item[0], reverse=True)
@@ -468,7 +572,7 @@ def list_character_refs(app_root):
             "key": b["key"],
             "value": f"{CHARACTER_REF_PREFIX}{b['key']}",
             "name": b["name"],
-            "aliases": b["aliases"],
+            "aliases": frozenset(b["aliases"]),
             "path": best_path,
             "duration_s": best_dur,
             "clip_count": len(scored),
@@ -476,28 +580,143 @@ def list_character_refs(app_root):
     return results
 
 
-def resolve_character_ref(selector, app_root):
+@dataclass(frozen=True)
+class ReferenceCatalog:
+    characters: tuple
+    choices: dict
+    sources: tuple
+    candidates: tuple
+
+
+def _wav_inventory(directory):
+    try:
+        with os.scandir(directory) as entries:
+            files = []
+            for entry in entries:
+                if not entry.name.lower().endswith(".wav"):
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    files.append((entry.name, None))
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    files.append((entry.name, (st.st_mode, st.st_size, st.st_mtime_ns)))
+            return tuple(files)
+    except OSError:
+        return None
+
+
+def _source_tree(parents):
+    sources = {}
+    for parent in parents:
+        children = {}
+        try:
+            with os.scandir(parent) as entries:
+                for entry in entries:
+                    try:
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        children[parent / entry.name] = (st.st_mode, st.st_size, st.st_mtime_ns)
+        except OSError:
+            continue
+        sources.update(sorted(children.items()))
+    return sources
+
+
+def reference_catalog(app_root):
+    """Share one inventory across character, file and source selectors."""
+    key = Path(os.path.abspath(app_root))
+    with _REF_LOCK:
+        cached = _REF_CATALOG_CACHE.get(key)
+        root, previous_fingerprint, previous_inventory, previous_catalog = cached or (key.resolve(), None, {}, None)
+        config_sig, characters, declared, declared_files, declared_dirs = _character_config(root)
+        parents = (root / "data/speech", root / "data/models")
+        directories = _source_tree(parents)
+        source_paths = tuple(directories)
+        generated_paths = (root / REF_ROOT, root / TEST_ROOT / "refs")
+        gsv_paths = tuple(gsv / "refs" for gsv in discover_gpt_sovits_dirs(root))
+        for directory in (*generated_paths, *gsv_paths, *declared_dirs):
+            if directory not in directories:
+                directories[directory] = _stat_signature(directory)
+        inventory = {}
+        for directory, sig in directories.items():
+            if sig and stat.S_ISDIR(sig[0]):
+                # Empty directories only need another scan when their entries change.
+                entries = () if previous_inventory.get(directory) == (sig, ()) else _wav_inventory(directory)
+                inventory[directory] = sig, entries
+        explicit = {
+            path: sig for path, parent in declared_files.items()
+            if parent not in inventory and (sig := _stat_signature(path)) and stat.S_ISREG(sig[0])
+        }
+        fingerprint = config_sig, source_paths, generated_paths, gsv_paths, inventory, explicit
+        if fingerprint == previous_fingerprint:
+            return previous_catalog
+
+        media_dirs = {}
+        fingerprints = dict(explicit)
+        for directory, (_, entries) in inventory.items():
+            paths = []
+            for name, signature in sorted(entries or (), key=lambda item: (item[0].lower() != "ref.wav", item[0].lower())):
+                if not signature:
+                    continue
+                path = directory / name
+                fingerprints[path] = signature
+                paths.append(path)
+            media_dirs[directory] = paths
+        resolved_paths = {}
+        for path in fingerprints:
+            try:
+                resolved_paths[path] = path.resolve()
+            except OSError:
+                continue
+        source_dirs = {p: media_dirs.get(p, ()) for p in source_paths}
+        generated_dirs = {p: media_dirs.get(p, ()) for p in generated_paths}
+        gsv_refs = {p: media_dirs.get(p, ()) for p in gsv_paths}
+        refs = tuple(_list_character_refs(
+            characters, declared, source_dirs, generated_dirs, media_dirs, fingerprints, resolved_paths,
+        ))
+        candidates = tuple(_ref_candidates(source_dirs, generated_dirs, gsv_refs))
+        choices = _ref_choices(root, refs, candidates, fingerprints, resolved_paths)
+        catalog = ReferenceCatalog(refs, choices, _ref_sources(source_dirs, root), candidates)
+        _REF_CATALOG_CACHE[key] = root, fingerprint, inventory, catalog
+        return catalog
+
+
+def list_character_refs(app_root):
+    return [{**ref, "aliases": set(ref["aliases"])} for ref in reference_catalog(app_root).characters]
+
+
+def list_ref_source_dirs(app_root, *, catalog=None):
+    catalog = catalog if catalog is not None else reference_catalog(app_root)
+    return [item.copy() for item in catalog.sources]
+
+
+def resolve_character_ref(selector, app_root, *, catalog=None):
     raw = str(selector or "").strip()
     if raw.lower().startswith(CHARACTER_REF_PREFIX):
         raw = raw[len(CHARACTER_REF_PREFIX):].strip()
     if not raw:
         return None
     target = raw.casefold()
-    for item in list_character_refs(app_root):
+    catalog = catalog if catalog is not None else reference_catalog(app_root)
+    for item in catalog.characters:
         if item["key"].casefold() == target or item["name"].casefold() == target or target in item["aliases"]:
-            return item
+            return {**item, "aliases": set(item["aliases"])}
     return None
 
 
-def resolve_ref_audio(ref_value, app_root, character_name=""):
+def resolve_ref_audio(ref_value, app_root, character_name="", *, catalog=None):
     """Resolve either `character:<key>`, an explicit path, or automatic character longest dry vocal."""
     raw = str(ref_value or "").strip()
     if raw.lower().startswith(CHARACTER_REF_PREFIX):
-        found = resolve_character_ref(raw, app_root)
+        found = resolve_character_ref(raw, app_root, catalog=catalog)
         return found["path"] if found else None
     if raw:
         return rooted_path(raw, app_root)
-    return default_ref_audio(app_root, character_name=character_name)
+    return default_ref_audio(app_root, character_name=character_name, catalog=catalog)
 
 
 def ref_display_label(ref_value, app_root, character_name=""):
@@ -513,47 +732,56 @@ def ref_display_label(ref_value, app_root, character_name=""):
     return path.stem if path else ""
 
 
-def list_ref_audio_choices(app_root, current_ref=""):
+def _ref_choices(root, refs, candidates, fingerprints, resolved_paths):
     options = {}
-    for item in list_character_refs(app_root):
+    for item in refs:
         dur_text = f"{item['duration_s']:.1f} 秒" if item["duration_s"] else "可用"
         label = f"角色最长干声 | {item['name']}（{dur_text}，{item['path'].stem}）"
         options[item["value"]] = {"value": item["value"], "label": label}
-    for path, group in _ref_candidates(app_root):
-        value = display_path(path, app_root)
-        options[value] = _ref_choice(value, path, group)
-    if current_ref and current_ref not in options:
+    for path, group in candidates:
+        resolved = resolved_paths.get(path)
+        if resolved is not None:
+            value = resolved.relative_to(root).as_posix() if resolved.is_relative_to(root) else resolved.as_posix()
+            options[value] = _ref_choice(value, resolved, group, fingerprints[path], stem=path.stem)
+    return options
+
+
+def list_ref_audio_choices(app_root, current_ref="", *, catalog=None):
+    catalog = catalog if catalog is not None else reference_catalog(app_root)
+    options = [item.copy() for item in catalog.choices.values()]
+    if current_ref and current_ref not in catalog.choices:
         if str(current_ref).lower().startswith(CHARACTER_REF_PREFIX):
             name = str(current_ref)[len(CHARACTER_REF_PREFIX):]
-            options[current_ref] = {"value": current_ref, "label": f"角色最长干声 | {name}（未找到干声）"}
+            options.append({"value": current_ref, "label": f"角色最长干声 | {name}（未找到干声）"})
         else:
-            options[current_ref] = _ref_choice(current_ref, rooted_path(current_ref, app_root), "已选")
-    return list(options.values())
+            path = rooted_path(current_ref, app_root)
+            options.append(_ref_choice(current_ref, path, "已选", _stat_signature(path)))
+    return options
 
 
-def _ref_choice(value, path, group):
-    _, duration = _ref_status(path)
-    try:
-        detail = f"{duration:.1f} 秒" if duration else f"{path.stat().st_size / 1024:.0f} KB"
-    except OSError:
-        detail = "文件不可用"
-    return {"value": value, "label": f"{group} | {path.stem}（{detail}）"}
+def _ref_choice(value, path, group, signature, *, stem=None):
+    _, (_, duration) = _wave_metadata(path, signature)
+    detail = "文件不可用"
+    if signature:
+        detail = f"{duration:.1f} 秒" if duration else f"{signature[1] / 1024:.0f} KB"
+    return {"value": value, "label": f"{group} | {stem or path.stem}（{detail}）"}
 
 
-def default_ref_audio(app_root, character_name=""):
+def default_ref_audio(app_root, character_name="", *, catalog=None):
     if character_name:
-        found = resolve_character_ref(character_name, app_root)
-        if found and _ref_status(found["path"])[0]:
-            return found["path"].resolve()
+        catalog = catalog if catalog is not None else reference_catalog(app_root)
+        found = resolve_character_ref(character_name, app_root, catalog=catalog)
+        if found:
+            return found["path"]
     for relative in (REF_ROOT / "nanami_ref_9s.wav", TEST_ROOT / "refs/nanami_ref_9s.wav",
                      Path("data/speech/nanami/ref.wav")):
         path = Path(app_root) / relative
         if _ref_status(path)[0]:
             return path.resolve()
-    chars = list_character_refs(app_root)
-    if chars:
-        return chars[0]["path"].resolve()
-    return next((path.resolve() for path, _ in _ref_candidates(app_root) if _ref_status(path)[0]), None)
+    catalog = catalog if catalog is not None else reference_catalog(app_root)
+    if catalog.characters:
+        return catalog.characters[0]["path"]
+    return next((path.resolve() for path, _ in catalog.candidates if _ref_status(path)[0]), None)
 
 
 def build_reference_audio(source_path, out_dir, name=None, target_min_s=6.0, target_max_s=12.0):
@@ -607,6 +835,7 @@ def build_reference_audio(source_path, out_dir, name=None, target_min_s=6.0, tar
         os.replace(temporary, output)
     finally:
         temporary.unlink(missing_ok=True)
+    invalidate_ref_cache()
     return {"path": str(output), "duration_s": len(samples) / RATE, "clips": used, "peak_dbfs": -1.0}
 
 
@@ -614,7 +843,16 @@ def _windows_flags():
     return {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 
 
-def probe_gpu():
+def probe_gpu(force=False):
+    global _GPU_CACHE
+    with _PROBE_LOCK:
+        if force or _GPU_CACHE is None or time.monotonic() >= _GPU_CACHE[0]:
+            result = _probe_gpu()
+            _GPU_CACHE = time.monotonic() + (600 if result["ok"] else 30), result
+        return _GPU_CACHE[1].copy()
+
+
+def _probe_gpu():
     """Fast NVIDIA GPU & VRAM probe without importing torch."""
     smi = shutil.which("nvidia-smi")
     if not smi and os.name == "nt":
@@ -660,18 +898,7 @@ def disk_status(path, min_free_gb=10.0):
             "is_c_drive": is_c, "ok": ok, "detail": detail}
 
 
-def probe_svc_env(cfg, app_root):
-    python = resolve_svc_python(cfg.svc_python, app_root)
-    if python == Path(sys.executable) and getattr(cfg, "runner_python", ""):
-        python = resolve_svc_python(cfg.runner_python, app_root)
-    repo = resolve_svc_repo(cfg.svc_repo, app_root)
-    cache = resolve_svc_cache(cfg.svc_cache_dir, app_root)
-    ref = resolve_ref_audio(cfg.svc_ref_audio, app_root, character_name=getattr(cfg, "character_name", ""))
-    ref_ok, duration = _ref_status(ref) if ref else (False, 0.0)
-    ffmpeg = resolve_ffmpeg(python, app_root)
-    ffmpeg_ok = bool(ffmpeg)
-    python_ok = False
-    errors = []
+def _run_python_probe(python, app_root):
     try:
         check = subprocess.run(
             [str(python), "-B", "-c",
@@ -680,16 +907,57 @@ def probe_svc_env(cfg, app_root):
             cwd=app_root, env=python_environment(python, app_root), capture_output=True,
             text=True, errors="replace", timeout=4, **_windows_flags(),
         )
-        python_ok = check.returncode == 0
-        if not python_ok:
-            errors.append(f"SVC Python 不可用（{check.stderr.strip() or '缺少 Seed-VC 或分离运行依赖'}）")
+        if check.returncode == 0:
+            return ""
+        return f"SVC Python 不可用（{check.stderr.strip() or '缺少 Seed-VC 或分离运行依赖'}）"
     except (OSError, subprocess.TimeoutExpired) as exc:
-        errors.append(f"SVC Python 无法启动（{exc}）")
+        return f"SVC Python 无法启动（{exc}）"
+
+
+def _probe_python(python, app_root, force):
+    portable = Path(app_root) / TEST_ROOT / "cache/tmp/python311_v2/python.exe"
+    bases = (python.parent, python.parent.parent)
+    if python == portable:
+        bases += (Path(app_root) / TEST_ROOT / "venv",)
+    watched = [python]
+    for base in dict.fromkeys(bases):
+        watched.append(base / "pyvenv.cfg")
+        if os.name == "nt":
+            watched.append(base / "Lib/site-packages")
+        else:
+            watched.extend(lib / "site-packages" for lib in (base / "lib").glob("python*"))
+    signature = tuple((p, _stat_signature(p)) for p in watched)
+    key = python, Path(app_root)
+    with _PROBE_LOCK:
+        cached = _PYTHON_CACHE.get(key)
+        if not force and cached and cached[0] == signature and time.monotonic() < cached[1]:
+            return cached[2]
+        error = _run_python_probe(python, app_root)
+        _PYTHON_CACHE[key] = signature, time.monotonic() + 120, error
+        return error
+
+
+def probe_svc_env(cfg, app_root, force=False, *, catalog=None):
+    app_root = Path(app_root).resolve()
+    if force:
+        discover_gpt_sovits_dirs(app_root, force=True)
+    python = resolve_svc_python(cfg.svc_python, app_root)
+    if python == Path(sys.executable) and getattr(cfg, "runner_python", ""):
+        python = resolve_svc_python(cfg.runner_python, app_root)
+    repo = resolve_svc_repo(cfg.svc_repo, app_root)
+    cache = resolve_svc_cache(cfg.svc_cache_dir, app_root)
+    ref = resolve_ref_audio(cfg.svc_ref_audio, app_root, character_name=getattr(cfg, "character_name", ""), catalog=catalog)
+    ref_ok, duration = _wave_metadata(ref, _stat_signature(ref))[1] if ref else (False, 0.0)
+    ffmpeg = resolve_ffmpeg(python, app_root)
+    ffmpeg_ok = bool(ffmpeg)
+    python_error = _probe_python(python, app_root, force)
+    python_ok = not python_error
+    errors = [python_error] if python_error else []
     if not repo:
         errors.append("找不到 Seed-VC 仓库")
     if not ffmpeg_ok:
         errors.append("找不到 ffmpeg")
-    missing_ckpts = missing_checkpoints(repo, cache)
+    missing_ckpts = missing_checkpoints(repo, cache, force=force)
     checkpoints_ok = len(missing_ckpts) == 0
     if not checkpoints_ok:
         errors.append(f"Seed-VC 缺少 {len(missing_ckpts)}/{len(CHECKPOINTS)} 组核心权重")
@@ -701,7 +969,7 @@ def probe_svc_env(cfg, app_root):
         "python_ok": python_ok, "repo_ok": bool(repo), "checkpoints_ok": checkpoints_ok,
         "missing_checkpoints": missing_ckpts, "total_checkpoints": len(CHECKPOINTS),
         "ffmpeg": ffmpeg, "ffmpeg_ok": ffmpeg_ok,
-        "gpu": probe_gpu(), "disk": disk_status(cache),
+        "gpu": probe_gpu(force=force), "disk": disk_status(cache),
         "ref_path": str(ref or ""), "ref_ok": ref_ok, "ref_duration_s": duration,
         "detail": "；".join(errors) or f"Seed-VC 已就绪，参考音色：{ref.stem}（{duration:.1f} 秒）",
     }

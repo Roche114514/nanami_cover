@@ -10,6 +10,7 @@ import shutil
 import threading
 import time
 import zipfile
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Callable
 
@@ -148,6 +149,13 @@ _DEFAULT_MANIFEST: dict[str, Any] = {
 _MANIFEST_CACHE: tuple[float, dict[str, Any]] | None = None
 _MANIFEST_LOCK = threading.Lock()
 _SHA_CACHE: dict[tuple[str, int, int], str] = {}
+_SETUP_LOCK = threading.Lock()
+_SETUP_CACHE: dict = {}
+
+
+def invalidate_setup_cache() -> None:
+    with _SETUP_LOCK:
+        _SETUP_CACHE.clear()
 
 
 def _cached_sha256(path: Path) -> str:
@@ -185,9 +193,24 @@ def scan_gpt_sovits_reusable(
     app_root: Path,
     manifest: dict[str, Any],
     required_sep_models: list[str],
+    *,
+    force: bool = False,
 ) -> dict[str, Any]:
     """Scan installed GPT-SoVITS folders for strictly SHA-256 compatible reusable assets."""
     gsv_dirs = svc.discover_gpt_sovits_dirs(app_root)
+    key = Path(app_root), tuple(gsv_dirs), json.dumps(manifest.get("weights", ()), sort_keys=True), tuple(required_sep_models)
+    with _SETUP_LOCK:
+        cached = _SETUP_CACHE.get(key)
+        if (not force and cached and time.monotonic() < cached[0]
+                and all(svc._stat_signature(p) == sig for p, sig in cached[1].items())):
+            return deepcopy(cached[2])
+        watched = {}
+        result = _scan_gpt_sovits_reusable(gsv_dirs, manifest, required_sep_models, watched)
+        _SETUP_CACHE[key] = time.monotonic() + 30, watched, result
+        return deepcopy(result)
+
+
+def _scan_gpt_sovits_reusable(gsv_dirs, manifest, required_sep_models, watched):
     if not gsv_dirs:
         return {
             "found": False,
@@ -225,9 +248,11 @@ def scan_gpt_sovits_reusable(
 
     for gsv in gsv_dirs:
         ff = gsv / "runtime" / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+        watched[ff] = svc._stat_signature(ff)
         if not ffmpeg_found and ff.is_file():
             ffmpeg_found = str(ff)
         refs_dir = gsv / "refs"
+        watched[refs_dir] = svc._stat_signature(refs_dir)
         if refs_dir.is_dir():
             ref_count += len([p for p in refs_dir.glob("*") if p.is_file() and p.suffix.lower() == ".wav"])
 
@@ -238,45 +263,51 @@ def scan_gpt_sovits_reusable(
             gsv / "data" / "models" / "uvr_models",
         ]
         for sdir in search_dirs:
-            if not sdir.is_dir():
-                continue
-            for cand in sdir.rglob("*"):
-                if not cand.is_file():
-                    continue
-                low = cand.name.casefold()
-                if low in weight_targets:
-                    try:
-                        csize = cand.stat().st_size
-                    except OSError:
+            watched[sdir] = svc._stat_signature(sdir)
+            for folder, _, names in os.walk(sdir):
+                directory = Path(folder)
+                watched[directory] = svc._stat_signature(directory)
+                for name in names:
+                    low = name.casefold()
+                    if low not in weight_targets and low not in sep_wanted_files:
                         continue
-                    for group, fmeta in weight_targets[low]:
-                        key = (group["group"], fmeta["filename"])
-                        if key in matched_weights:
+                    cand = directory / name
+                    watched[cand] = svc._stat_signature(cand)
+                    if not cand.is_file():
+                        continue
+                    if low in weight_targets:
+                        try:
+                            csize = cand.stat().st_size
+                        except OSError:
                             continue
-                        exp_size = int(fmeta.get("size") or 0)
-                        exp_sha = str(fmeta.get("sha256") or "").lower()
-                        if exp_size and csize != exp_size:
-                            incompatible.append(f"{cand.name}（规格不同，已跳过）")
-                            continue
-                        if exp_sha and _cached_sha256(cand) == exp_sha:
-                            matched_weights[key] = {
-                                "group": group["group"],
-                                "repo": group["repo"],
-                                "revision": group["revision"],
-                                "filename": fmeta["filename"],
+                        for group, fmeta in weight_targets[low]:
+                            key = (group["group"], fmeta["filename"])
+                            if key in matched_weights:
+                                continue
+                            exp_size = int(fmeta.get("size") or 0)
+                            exp_sha = str(fmeta.get("sha256") or "").lower()
+                            if exp_size and csize != exp_size:
+                                incompatible.append(f"{cand.name}（规格不同，已跳过）")
+                                continue
+                            if exp_sha and _cached_sha256(cand) == exp_sha:
+                                matched_weights[key] = {
+                                    "group": group["group"],
+                                    "repo": group["repo"],
+                                    "revision": group["revision"],
+                                    "filename": fmeta["filename"],
+                                    "src": str(cand),
+                                    "size": csize,
+                                }
+                    if low in sep_wanted_files and low not in matched_sep:
+                        canonical, exp_sha = sep_wanted_files[low]
+                        if _cached_sha256(cand) == exp_sha:
+                            matched_sep[low] = {
+                                "filename": canonical,
                                 "src": str(cand),
-                                "size": csize,
+                                "size": cand.stat().st_size,
                             }
-                if low in sep_wanted_files and low not in matched_sep:
-                    canonical, exp_sha = sep_wanted_files[low]
-                    if _cached_sha256(cand) == exp_sha:
-                        matched_sep[low] = {
-                            "filename": canonical,
-                            "src": str(cand),
-                            "size": cand.stat().st_size,
-                        }
-                    else:
-                        incompatible.append(f"{cand.name}（版本/量化不同，已跳过）")
+                        else:
+                            incompatible.append(f"{cand.name}（版本/量化不同，已跳过）")
 
     reusable_weights = list(matched_weights.values())
     reusable_sep = list(matched_sep.values())
@@ -354,6 +385,7 @@ def import_reusable_from_gpt_sovits(
             except OSError as exc:
                 logger.warning("nanami_cover: 复用 GPT-SoVITS 分离模型失败 %s：%s", item["filename"], exc)
 
+    invalidate_setup_cache()
     return {"imported": imported_files, "saved_bytes": saved_bytes, "scan": scan}
 
 
@@ -402,8 +434,8 @@ def _sep_model_ready(model_name: str, model_dirs: list[str], state_fn: Callable[
     return state_fn(model_name, model_dirs).get("state") == "ok"
 
 
-def _preferred_ref_source(app_root: Path) -> str:
-    sources = svc.list_ref_source_dirs(app_root)
+def _preferred_ref_source(app_root: Path, *, catalog=None) -> str:
+    sources = svc.list_ref_source_dirs(app_root, catalog=catalog)
     if not sources:
         return ""
     for item in sources:
@@ -441,21 +473,28 @@ def inspect_setup(
     model_dirs: list[str],
     *,
     model_state_fn: Callable[[str, list[str]], dict[str, Any]],
+    force: bool = False,
+    catalog: svc.ReferenceCatalog | None = None,
 ) -> dict[str, Any]:
     app_root = Path(app_root).resolve()
     manifest = get_manifest(allow_remote=False)
-    probe = svc.probe_svc_env(cfg, app_root)
+    catalog = catalog if catalog is not None else svc.reference_catalog(app_root)
+    probe = svc.probe_svc_env(cfg, app_root, force=force, catalog=catalog)
     base_dir = install_base_dir(app_root)
     cache_dir = Path(probe["cache_dir"])
     repo_path = Path(probe["repo"]) if probe.get("repo") else None
 
     runtime_ok = bool(probe["python_ok"] and probe["repo_ok"] and probe["ffmpeg_ok"])
-    runtime_running = (downloads.task(RUNTIME_TASK_ID) is not None and downloads.task(RUNTIME_TASK_ID).running)
+    runtime_task = downloads.task(RUNTIME_TASK_ID)
+    runtime_running = runtime_task is not None and runtime_task.running
 
     missing_weight_groups = []
     ready_weight_count = 0
+    missing_repos = set(probe["missing_checkpoints"])
     for group in manifest["weights"]:
-        if _weight_group_ready(repo_path, cache_dir, group):
+        ready = (group["repo"] not in missing_repos if group["repo"] in svc.CHECKPOINTS
+                 else _weight_group_ready(repo_path, cache_dir, group))
+        if ready:
             ready_weight_count += 1
         else:
             missing_weight_groups.append(group)
@@ -469,12 +508,12 @@ def inspect_setup(
     sep_ok = len(missing_sep) == 0
 
     ref_ok = bool(probe["ref_ok"])
-    default_ref_source = _preferred_ref_source(app_root)
+    default_ref_source = _preferred_ref_source(app_root, catalog=catalog)
     can_auto_ref = (not ref_ok) and bool(default_ref_source)
 
     gpu = probe.get("gpu") or svc.probe_gpu()
     disk = svc.disk_status(base_dir)
-    gsv_scan = scan_gpt_sovits_reusable(app_root, manifest, required_sep)
+    gsv_scan = scan_gpt_sovits_reusable(app_root, manifest, required_sep, force=force)
 
     missing_bytes = 0
     missing_labels: list[str] = []
@@ -681,6 +720,8 @@ def _start_runtime_task(
             if marker_src.is_file():
                 shutil.copy2(marker_src, base_dir / "svc_runtime_manifest.json")
             zip_path.unlink(missing_ok=True)
+            svc.invalidate_probe_cache()
+            invalidate_setup_cache()
             if on_ready is not None:
                 on_ready()
             try_auto_build_default_ref(app_root, save_ref=save_ref)
@@ -750,6 +791,7 @@ def start_setup(
     scope: str = "all",
     task_id: str = "",
 ) -> dict[str, Any]:
+    invalidate_setup_cache()
     app_root = Path(app_root).resolve()
     base_dir = install_base_dir(app_root)
     disk = svc.disk_status(base_dir)

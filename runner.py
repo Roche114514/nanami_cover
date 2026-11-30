@@ -1100,12 +1100,16 @@ def dereverb_model_choices(
     current: str = "",
     *,
     progress: Mapping[str, float] | None = None,
+    model_dirs: list[str] | None = None,
 ) -> list[dict[str, str]]:
     """设置页下拉：去混响模型，同样标质量与速度（下载中带百分比）。"""
 
+    folders = dict.fromkeys((
+        root / "data/models/uvr_models", root / "data/models/uvr_deecho",
+        *(Path(hint) for hint in (MODEL_DIR_HINTS if model_dirs is None else model_dirs)),
+    ))
+
     def _downloaded(value: str) -> bool:
-        folders = [root / "data" / "models" / "uvr_models", root / "data" / "models" / "uvr_deecho"]
-        folders += [Path(hint) for hint in MODEL_DIR_HINTS]
         candidates = [root / value]
         for folder in folders:
             for suffix in ("", ".pth", ".ckpt"):
@@ -1685,7 +1689,7 @@ def separate_with_separator(
     return _sibling_module("sep_runner.py").pick_pair(files, karaoke=karaoke)
 
 
-# 名字 · 质量 · 速度（短标签，避免下拉里被截断）
+# 名字 | 质量 | 速度（短标签，避免下拉里被截断）
 def _model_label(
     name: str,
     quality: str,
@@ -1694,7 +1698,7 @@ def _model_label(
     downloaded: bool | None,
     percent: float | None = None,
 ) -> str:
-    label = f"{name} · {quality} · {speed}"
+    label = f"{name} | {quality} | {speed}"
     # 下载中就把百分比顶上去：设置页不刷新也能看出"它真的在动"
     if percent is not None:
         return label + f" ⬇ {percent:.0f}%"
@@ -1720,18 +1724,22 @@ def separator_model_choices(
     current: str = "",
     *,
     progress: Mapping[str, float] | None = None,
+    model_dirs: list[str] | None = None,
 ) -> list[dict[str, str]]:
     """设置页下拉：两轨分离模型，标签里直接写清质量与速度。
 
     `progress` 是 {模型名: 百分比}：正在下载的那些标 `⬇ 46%`，比干巴巴一个 ⬇ 有用。
     """
 
+    folders = dict.fromkeys((
+        root, root / "data/models/uvr_models",
+        *(Path(hint) for hint in (MODEL_DIR_HINTS if model_dirs is None else model_dirs)),
+    ))
+
     def _downloaded(value: str) -> bool:
         # 模型可能放在好几个地方（设置里的 model_dir、app_root、插件本级），
         # 只扫其中一处会全标成"需下载"（实测：明明下好了，下拉里全是 ⬇）。
-        candidates = [root / value, root / "data" / "models" / "uvr_models" / value]
-        candidates += [Path(hint) / value for hint in MODEL_DIR_HINTS]
-        return any(one.is_file() for one in candidates)
+        return any((folder / value).is_file() for folder in folders)
 
     def _label(value: str, name: str, quality: str, speed: str) -> str:
         return _model_label(
@@ -1759,14 +1767,17 @@ KARAOKE_ROFORMER = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"
 
 
 def karaoke_model_choices(root: Path, current: str = "", *,
-                          progress: Mapping[str, float] | None = None) -> list[dict[str, str]]:
+                          progress: Mapping[str, float] | None = None,
+                          model_dirs: list[str] | None = None) -> list[dict[str, str]]:
     state = "已就绪" if duality_available(root) else "本地没有"
     options = [
-        {"value": "duality_mix", "label": f"Duality · 原始混音（{state}）"},
-        {"value": "duality_vocals", "label": f"Duality · 完整人声（{state}）"},
+        {"value": "duality_mix", "label": f"Duality | 原始混音（{state}）"},
+        {"value": "duality_vocals", "label": f"Duality | 完整人声（{state}）"},
     ]
-    directories = [root / "data/models/uvr_models", root / "tmp/svc_test/cache/uvr_models"]
-    directories.extend(Path(hint) for hint in MODEL_DIR_HINTS)
+    directories = dict.fromkeys((
+        root / "data/models/uvr_models", root / "tmp/svc_test/cache/uvr_models",
+        *(Path(hint) for hint in (MODEL_DIR_HINTS if model_dirs is None else model_dirs)),
+    ))
     model_names = dict.fromkeys([KARAOKE_ROFORMER, *(
         path.name for directory in directories for path in sorted(directory.glob("*.ckpt"))
         if "karaoke" in path.name.lower()

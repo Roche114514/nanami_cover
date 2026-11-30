@@ -560,6 +560,7 @@ const PLAYED_LABEL = { done: "已播完", skipped: "已切歌", stopped: "已停
 const RUN_LABEL = { running: "进行中", queued: "排队中", done: "完成", failed: "失败", cancelled: "已取消" };
 
 const el = (id) => document.getElementById(id);
+const SNAPSHOT_KEY = "community.nanami.cover:request-desk:v1";
 
 const runtime = {
   token: "",
@@ -568,12 +569,43 @@ const runtime = {
   actionBase: DEFAULT_ACTION_BASE,
   engine: "svc",
   settingsLoaded: false,
+  formTouched: new Set(),
   refTouched: false,
   selectedRef: "",
   refOptionsSig: "",
   playingTitle: "",
   submitting: false,
+  controller: new AbortController(),
+  inFlight: null,
+  probeInFlight: null,
+  queueInFlight: false,
+  probeRef: "",
+  pendingProbe: null,
+  snapshot: {},
+  queueTimer: 0,
+  settingsTimer: 0,
 };
+
+function writeSnapshot() {
+  try {
+    sessionStorage.setItem(SNAPSHOT_KEY, JSON.stringify(runtime.snapshot));
+  } catch (error) {
+    // 存储不可用时仍可点歌
+  }
+}
+
+function restoreSnapshot() {
+  try {
+    const snapshot = JSON.parse(sessionStorage.getItem(SNAPSHOT_KEY));
+    if (!snapshot?.settings?.values) return;
+    runtime.snapshot = snapshot;
+    applySettings(snapshot.settings, true);
+    const status = cachedProbe(el("q-ref").value);
+    if (status) renderSvcProbe(status);
+  } catch (error) {
+    // 首次打开或缓存不可用时等后台请求
+  }
+}
 
 function esc(value) {
   return String(value == null ? "" : value).replace(/[&<>"]/g, (ch) => ({
@@ -608,14 +640,15 @@ function tokenFromUrl() {
   return params.get("shinsekai_bridge_token") || params.get("token") || params.get("bridge_token") || "";
 }
 
-async function loadRuntime(force) {
+async function loadRuntime(force, signal = runtime.controller.signal) {
   if (!force && runtime.token) return;
   const fromUrl = tokenFromUrl();
   if (fromUrl) runtime.token = fromUrl;
   try {
-    const response = await fetch("./runtime.json?_=" + Date.now(), { cache: "no-store" });
+    const response = await fetch("./runtime.json?_=" + Date.now(), { cache: "no-store", signal });
     if (response.ok) {
       const data = await response.json();
+      if (signal.aborted) return;
       if (!runtime.token || force) runtime.token = String(data.token || runtime.token || "");
       runtime.skipRoute = String(data.skipRoute || DEFAULT_SKIP_PATH);
       runtime.uiRoute = String(data.uiRoute || DEFAULT_UI_PATH);
@@ -632,23 +665,24 @@ function withToken(url) {
   return url + (url.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(token);
 }
 
-async function callAction(actionId, values) {
+async function callAction(actionId, values, signal = runtime.controller.signal) {
   const base = (runtime.actionBase || DEFAULT_ACTION_BASE) + "/" + encodeURIComponent(actionId);
   const doPost = async (useToken) => fetch(useToken ? withToken(base) : base, {
     method: "POST",
     credentials: "same-origin",
     cache: "no-store",
+    signal,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ values: values || {} }),
   });
 
   let response = await doPost(true);
   if (!response.ok && (response.status === 401 || response.status === 403)) {
-    await loadRuntime(true);
+    await loadRuntime(true, signal);
     response = await doPost(true);
   }
   let data = null;
-  try { data = await response.json(); } catch (e) { data = null; }
+  try { data = await response.json(); } catch (error) { signal.throwIfAborted(); }
   if (!response.ok) {
     throw new Error((data && data.message) || ("HTTP " + response.status));
   }
@@ -680,83 +714,138 @@ function populateSelect(selectEl, options, selected) {
   if (selected != null) selectEl.value = String(selected);
 }
 
-async function syncSettings() {
-  try {
+function applySettings({ values, refField }, cached = false) {
+  if (refField) {
+    const refEl = el("q-ref");
+    const opts = refField.options;
+    const sig = JSON.stringify(opts);
+    const fallbackRef = String(values.svc_ref_audio || refField.defaultValue || "");
+    const desired = runtime.refTouched ? runtime.selectedRef : fallbackRef;
+    if (sig !== runtime.refOptionsSig && document.activeElement !== refEl) {
+      populateSelect(refEl, opts, desired);
+      if (desired && refEl.value !== desired) {
+        refEl.value = fallbackRef;
+      }
+      runtime.refOptionsSig = sig;
+    } else if (!runtime.refTouched && document.activeElement !== refEl && refEl.value !== fallbackRef) {
+      refEl.value = fallbackRef;
+    }
+    if (!runtime.refTouched) runtime.selectedRef = refEl.value;
+  }
+  if (!runtime.settingsLoaded) {
+    if (!runtime.formTouched.has("engine")) setEngineUi(values.conversion_engine || "svc");
+    if (values.source && !runtime.formTouched.has("q-source")) el("q-source").value = String(values.source);
+    if (["off", "auto"].includes(values.pitch_mode) && !runtime.formTouched.has("q-pitch")) {
+      el("q-pitch").value = String(values.pitch_mode);
+    }
+    runtime.settingsLoaded = !cached;
+  }
+
+  const kMap = {
+    duality_mix: "和声分离: Duality 混音直拆",
+    duality_vocals: "和声分离: Duality 人声二段",
+    "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt": "和声分离: Roformer Karaoke",
+  };
+  const kVal = String(values.karaoke_model || "duality_mix");
+  el("karaoke-chip").textContent = kMap[kVal] || ("和声分离: " + kVal.slice(0, 22));
+}
+
+function syncSettings() {
+  const signal = runtime.controller.signal;
+  if (signal.aborted) return;
+  if (runtime.inFlight) return runtime.inFlight;
+  runtime.inFlight = (async () => {
+    if (runtime.probeInFlight) await runtime.probeInFlight;
+    if (signal.aborted) return false;
     const url = withToken((runtime.uiRoute || DEFAULT_UI_PATH) + "?_=" + Date.now());
-    const response = await fetch(url, { credentials: "same-origin", cache: "no-store" });
-    if (!response.ok) return;
+    const response = await fetch(url, { credentials: "same-origin", cache: "no-store", signal });
+    if (!response.ok) return false;
     const detail = await response.json();
     const pages = (detail && detail.pages) || [];
     const page = pages.find((one) => one.id === PAGE) || pages.find((one) => one.schema);
-    if (!page) return;
-
+    if (!page || signal.aborted) return false;
     const values = page.values || {};
     const fields = (page.schema || []).flatMap((group) => group.fields || []);
     const refField = fields.find((f) => f.key === "svc_ref_audio");
-    if (refField) {
-      const refEl = el("q-ref");
-      const opts = refField.options || [];
-      const sig = JSON.stringify(opts);
-      const fallbackRef = String(values.svc_ref_audio || refField.defaultValue || "");
-      const desired = runtime.refTouched ? runtime.selectedRef : fallbackRef;
-      if (sig !== runtime.refOptionsSig && document.activeElement !== refEl) {
-        populateSelect(refEl, opts, desired);
-        if (desired && refEl.value !== desired) {
-          refEl.value = fallbackRef;
-        }
-        runtime.refOptionsSig = sig;
-      } else if (!runtime.refTouched && document.activeElement !== refEl && refEl.value !== fallbackRef) {
-        refEl.value = fallbackRef;
-      }
-      if (!runtime.refTouched) {
-        runtime.selectedRef = refEl.value;
-      }
-    }
-    if (!runtime.settingsLoaded) {
-      setEngineUi(values.conversion_engine || "svc");
-      if (values.source) el("q-source").value = String(values.source);
-      if (values.pitch_mode === "off" || values.pitch_mode === "auto") {
-        el("q-pitch").value = String(values.pitch_mode);
-      }
-      runtime.settingsLoaded = true;
-    }
-
-    const kMap = {
-      duality_mix: "和声分离: Duality 混音直拆",
-      duality_vocals: "和声分离: Duality 人声二段",
-      "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt": "和声分离: Roformer Karaoke",
+    const settings = {
+      values: Object.fromEntries(["conversion_engine", "source", "pitch_mode", "karaoke_model", "svc_ref_audio"]
+        .map((key) => [key, values[key]])),
+      refField: refField && { options: refField.options || [], defaultValue: refField.defaultValue },
+      probeKey: JSON.stringify(["app_root", "runner_python", "svc_python", "svc_repo", "svc_cache_dir", "character_name"]
+        .map((key) => values[key] || "")),
+      statusText: page.schema?.find((group) => group.id === "models")?.description,
     };
-    const kVal = String(values.karaoke_model || "duality_mix");
-    el("karaoke-chip").textContent = kMap[kVal] || ("和声分离: " + kVal.slice(0, 22));
-  } catch (error) {
-    // 忽略读设置失败，不阻断队列展示
-  }
+    const oldRef = el("q-ref").value;
+    const oldOptions = runtime.refOptionsSig;
+    const previous = runtime.snapshot.settings;
+    const envChanged = previous?.probeKey !== settings.probeKey;
+    applySettings(settings);
+    if (envChanged) delete runtime.snapshot.probes;
+    runtime.snapshot.settings = settings;
+    writeSnapshot();
+    return oldRef !== el("q-ref").value || oldOptions !== runtime.refOptionsSig ||
+      envChanged || previous?.statusText !== settings.statusText;
+  })().catch(() => false).finally(() => { runtime.inFlight = null; });
+  return runtime.inFlight;
+}
+
+function renderSvcProbe(status) {
+  const banner = el("svc-banner");
+  banner.textContent = status.summary;
+  banner.className = "svc-banner " + (status.ok ? "ok" : "bad");
+}
+
+function cachedProbe(ref) {
+  return runtime.snapshot.probes?.find((entry) => entry.ref === ref)?.status;
 }
 
 async function runSvcProbe(silent) {
-  const banner = el("svc-banner");
-  if (!silent) {
-    banner.textContent = "正在自检 SVC 环境…";
-    banner.className = "svc-banner";
-  }
-  try {
-    const res = await callAction("probe_svc", { svc_ref_audio: el("q-ref").value });
-    const svc = (res.result && res.result.svc) || {};
-    const ok = Boolean(svc.ready);
-    const refDur = Number(svc.ref_duration_s) || 0;
-    const summary = ok
-      ? ("SVC 就绪" + (refDur > 0 ? " | 参考干声 " + refDur.toFixed(1) + "s" : ""))
-      : (svc.detail || res.message || "SVC 环境未就绪");
-    banner.textContent = summary;
-    banner.className = "svc-banner " + (ok ? "ok" : "bad");
-    if (!silent) {
-      toast(res.message || summary, ok ? "ok" : "bad");
+  const signal = runtime.controller.signal;
+  if (runtime.inFlight) await runtime.inFlight;
+  if (signal.aborted) return;
+  const ref = el("q-ref").value;
+  if (runtime.probeInFlight) {
+    if (!silent || ref !== runtime.probeRef) {
+      runtime.pendingProbe = (runtime.pendingProbe ?? true) && silent;
     }
-  } catch (error) {
-    banner.textContent = "SVC 状态暂不可读";
-    banner.className = "svc-banner bad";
-    if (!silent) toast("自检失败：" + (error.message || error), "bad");
+    return runtime.probeInFlight;
   }
+  runtime.probeRef = ref;
+  if (!silent) {
+    el("svc-banner").textContent = "正在自检 SVC 环境…";
+    el("svc-banner").className = "svc-banner";
+  }
+  runtime.probeInFlight = callAction("probe_svc", { svc_ref_audio: ref, force: !silent }, signal)
+    .then((res) => {
+      if (signal.aborted || ref !== el("q-ref").value) return;
+      const svc = res.result?.svc;
+      if (!svc) throw new Error(res.message || "SVC 环境未返回状态");
+      const ok = Boolean(svc.ready);
+      const refDur = Number(svc.ref_duration_s) || 0;
+      const summary = ok
+        ? ("SVC 就绪" + (refDur > 0 ? " | 参考干声 " + refDur.toFixed(1) + "s" : ""))
+        : (svc.detail || res.message || "SVC 环境未就绪");
+      const status = { ok, summary };
+      renderSvcProbe(status);
+      runtime.snapshot.probes = [{ ref, status }, ...(runtime.snapshot.probes || [])
+        .filter((entry) => entry.ref !== ref).slice(0, 7)];
+      writeSnapshot();
+      if (!silent) toast(res.message || summary, ok ? "ok" : "bad");
+    })
+    .catch((error) => {
+      if (signal.aborted || ref !== el("q-ref").value) return;
+      if (!silent || !cachedProbe(ref)) {
+        renderSvcProbe({ ok: false, summary: "SVC 状态暂不可读" });
+      }
+      if (!silent) toast("自检失败：" + (error.message || error), "bad");
+    })
+    .finally(() => {
+      runtime.probeInFlight = null;
+      const pending = runtime.pendingProbe;
+      runtime.pendingProbe = null;
+      if (!signal.aborted && pending !== null) runSvcProbe(pending);
+    });
+  return runtime.probeInFlight;
 }
 
 function renderStepper(stage) {
@@ -944,19 +1033,26 @@ function renderPipeline(data) {
 }
 
 async function refresh() {
+  const signal = runtime.controller.signal;
+  if (runtime.queueInFlight || signal.aborted) return;
+  runtime.queueInFlight = true;
   try {
-    const response = await fetch(SNAPSHOT_URL + "?_=" + Date.now(), { cache: "no-store" });
+    const response = await fetch(SNAPSHOT_URL + "?_=" + Date.now(), { cache: "no-store", signal });
     if (!response.ok) throw new Error("HTTP " + response.status);
     const data = await response.json();
+    if (signal.aborted) return;
     el("alert").classList.add("hidden");
     renderPlayer(data.playback || {});
     renderPipeline(data);
     el("stamp").textContent = "最后同步：" + (at(data.updated_at) || "--");
   } catch (error) {
+    if (signal.aborted) return;
     el("alert").classList.remove("hidden");
     el("alert").textContent = "读不到队列快照（" + error.message + "），页面会自动重试。";
     el("lamp").className = "dot warn";
     el("lamp-text").textContent = "离线";
+  } finally {
+    runtime.queueInFlight = false;
   }
 }
 
@@ -1027,7 +1123,7 @@ async function skipSong() {
       const base = runtime.skipRoute || DEFAULT_SKIP_PATH;
       let resp = await fetch(withToken(base), {
         method: "POST", credentials: "same-origin", cache: "no-store",
-        headers: { "Content-Type": "application/json" }, body: "{}",
+        headers: { "Content-Type": "application/json" }, body: "{}", signal: runtime.controller.signal,
       });
       if (!resp.ok) throw primaryErr;
       toast("已切歌", "ok");
@@ -1043,16 +1139,27 @@ async function skipSong() {
 
 /* 事件绑定 */
 document.querySelectorAll("#engine-seg button").forEach((btn) => {
-  btn.addEventListener("click", () => setEngineUi(btn.dataset.engine));
+  btn.addEventListener("click", () => {
+    runtime.formTouched.add("engine");
+    setEngineUi(btn.dataset.engine);
+  });
+});
+["q-source", "q-pitch"].forEach((id) => {
+  el(id).addEventListener("change", () => runtime.formTouched.add(id));
 });
 el("q-ref").addEventListener("change", () => {
   runtime.refTouched = true;
   runtime.selectedRef = el("q-ref").value;
+  const status = cachedProbe(runtime.selectedRef);
+  if (status) renderSvcProbe(status);
   runSvcProbe(true);
 });
 el("q-input").addEventListener("input", () => {
   const val = el("q-input").value.trim();
-  if (looksLikePath(val)) el("q-source").value = "local";
+  if (looksLikePath(val)) {
+    runtime.formTouched.add("q-source");
+    el("q-source").value = "local";
+  }
 });
 el("q-input").addEventListener("keydown", (event) => {
   if (event.key === "Enter") {
@@ -1062,7 +1169,10 @@ el("q-input").addEventListener("keydown", (event) => {
 });
 el("btn-submit").addEventListener("click", submitCover);
 el("btn-probe").addEventListener("click", () => runSvcProbe(false));
-el("btn-refresh").addEventListener("click", () => { syncSettings(); refresh(); runSvcProbe(true); });
+el("btn-refresh").addEventListener("click", () => {
+  refresh();
+  Promise.resolve(syncSettings()).then(() => runSvcProbe(true));
+});
 el("skip").addEventListener("click", skipSong);
 
 document.addEventListener("click", (event) => {
@@ -1086,13 +1196,36 @@ document.addEventListener("click", (event) => {
   }
 });
 
-loadRuntime().then(async () => {
+async function startRequests() {
+  const signal = runtime.controller.signal;
+  await loadRuntime(false, signal);
+  if (signal.aborted) return;
+  refresh();
+  runtime.queueTimer = window.setInterval(refresh, POLL_MS);
+  runtime.settingsTimer = window.setInterval(async () => {
+    if (!document.hidden && await syncSettings()) runSvcProbe(true);
+  }, 15000);
   await syncSettings();
-  await refresh();
-  runSvcProbe(true);
+  if (!signal.aborted) runSvcProbe(true);
+}
+
+function stopRequests() {
+  runtime.controller.abort();
+  window.clearInterval(runtime.queueTimer);
+  window.clearInterval(runtime.settingsTimer);
+  window.clearTimeout(toast.timer);
+}
+
+window.addEventListener?.("pagehide", stopRequests);
+window.addEventListener?.("beforeunload", stopRequests);
+window.addEventListener?.("pageshow", (event) => {
+  if (!event.persisted) return;
+  runtime.controller = new AbortController();
+  startRequests();
 });
-setInterval(refresh, POLL_MS);
-setInterval(syncSettings, 15000);
+
+restoreSnapshot();
+startRequests();
 </script>
 </body>
 </html>

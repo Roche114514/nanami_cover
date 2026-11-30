@@ -440,16 +440,16 @@ class NanamiCoverPlugin(PluginBase):
         )
         logger.info("nanami_cover: 已注册「唱歌设置」页面")
 
-    def _settings_schema(self) -> list[dict[str, Any]]:
-        global _SETTINGS_HINT, _MODEL_DIRS_HINT
-        cfg = self._store.get() if self._store else CoverSettings()
-        _SETTINGS_HINT = cfg
-        _MODEL_DIRS_HINT = self._model_dirs()
-        root = _installed_root(cfg)
+    def _settings_schema(self, cfg=None, *, root=None, catalog=None, ref=None) -> list[dict[str, Any]]:
+        cfg = cfg if cfg is not None else (self._store.get() if self._store else CoverSettings())
+        root = root if root is not None else _installed_root(cfg)
+        catalog = catalog if catalog is not None else svc.reference_catalog(root)
+        ref = ref if ref is not None else _reference_value(cfg, root, catalog=catalog)
+        model_dirs = self._model_dirs()
+        progress = downloads.progress_map()
         pth = _model_choices(root, cfg.rvc_model if cfg else "", ".pth")
         idx = _model_choices(root, cfg.rvc_index if cfg else "", ".index")
         current = cfg
-        ref = _reference_value(cfg, root)
         svc_visible = {"rvc": True, "conversion_engine": "svc"}
         rvc_visible = {"rvc": True, "conversion_engine": "rvc"}
         return [
@@ -459,7 +459,7 @@ class NanamiCoverPlugin(PluginBase):
                 # 所以点一下「刷新模型状态」这里就是最新的 ⬇/✓/百分比。
                 "id": "models",
                 "title": "模型状态",
-                "description": self._model_status_text(),
+                "description": self._model_status_text(cfg=cfg, root=root, model_dirs=model_dirs, catalog=catalog),
                 "fields": [],
             },
             {
@@ -476,10 +476,11 @@ class NanamiCoverPlugin(PluginBase):
                     {"key": "svc_ref_audio", "label": "参考音色", "type": "select",
                      "defaultValue": ref, "visibleWhen": svc_visible, "span": "full",
                      "options": [{"value": "", "label": "自动选择"},
-                                 *svc.list_ref_audio_choices(root, ref)]},
+                                 *svc.list_ref_audio_choices(root, ref, catalog=catalog)]},
                     {"key": "svc_ref_preset_dir", "label": "参考干声来源", "type": "select",
                      "defaultValue": "", "visibleWhen": svc_visible, "span": "full",
-                     "options": [{"value": "", "label": "选择角色语音目录"}, *svc.list_ref_source_dirs(root)]},
+                     "options": [{"value": "", "label": "选择角色语音目录"},
+                                 *svc.list_ref_source_dirs(root, catalog=catalog)]},
                     {"key": "svc_steps", "label": "扩散步数", "type": "integer",
                      "defaultValue": current.svc_steps, "min": 10, "max": 50, "step": 1,
                      "visibleWhen": svc_visible},
@@ -516,12 +517,14 @@ class NanamiCoverPlugin(PluginBase):
                      ],
                      "span": "full"},
                     {"key": "karaoke_model", "label": "和声分离模型", "type": "select",
-                     "defaultValue": current.karaoke_model, "options": _karaoke_options(root, current.karaoke_model),
+                     "defaultValue": current.karaoke_model,
+                     "options": _runner_module().karaoke_model_choices(
+                         root, current.karaoke_model, model_dirs=model_dirs, progress=progress),
                      "span": "full"},
                     {"key": "separator_model", "label": "分离模型", "type": "select",
-                     "description": "质量·速度见标签",
+                     "description": "质量和速度见标签",
                      "defaultValue": cfg.separator_model or "",
-                     "options": _separator_options(root, cfg.separator_model),
+                     "options": _separator_options(root, cfg.separator_model, model_dirs, progress),
                      "span": "full"},
                     {"key": "sep_overlap", "label": "分离速度档位", "type": "select",
                      "defaultValue": str(cfg.sep_overlap),
@@ -533,9 +536,9 @@ class NanamiCoverPlugin(PluginBase):
                     {"key": "deecho", "label": "去混响", "type": "checkbox",
                      "defaultValue": current.deecho},
                     {"key": "dereverb_model", "label": "去混响模型", "type": "select",
-                     "description": "质量·速度见标签",
+                     "description": "质量和速度见标签",
                      "defaultValue": cfg.dereverb_model or "",
-                     "options": _dereverb_options(root, cfg.dereverb_model),
+                     "options": _dereverb_options(root, cfg.dereverb_model, model_dirs, progress),
                      "span": "full"},
                 ],
             },
@@ -628,12 +631,12 @@ class NanamiCoverPlugin(PluginBase):
             },
         ]
 
-    def _refresh_schema(self) -> None:
+    def _refresh_schema(self, cfg=None, *, root=None, catalog=None, ref=None) -> None:
         cached = getattr(self, "_schema_ref", None)
         if not cached:
             return
         try:
-            fresh = self._settings_schema()
+            fresh = self._settings_schema(cfg, root=root, catalog=catalog, ref=ref)
         except Exception:  # noqa: BLE001
             logger.exception("nanami_cover: 刷新设置页 schema 失败，沿用旧的")
             return
@@ -643,14 +646,17 @@ class NanamiCoverPlugin(PluginBase):
     def _settings_values(self) -> dict[str, Any]:
         # 宿主读页面时先调 load_values，再读 schema，所以在这里原地刷新模型列表：
         # 新放进 data/models/rvc/ 的模型不用重载插件就能出现在下拉里。
-        self._refresh_schema()
         cfg = self._store.get() if self._store else CoverSettings()
+        root = _installed_root(cfg)
+        catalog = svc.reference_catalog(root)
+        ref = _reference_value(cfg, root, catalog=catalog)
+        self._refresh_schema(cfg, root=root, catalog=catalog, ref=ref)
         return {
             "character_name": cfg.character_name,
             "app_root": cfg.app_root,
             "runner_python": cfg.runner_python,
             **{key: getattr(cfg, key) for key in _SVC_KEYS},
-            "svc_ref_audio": _reference_value(cfg, _installed_root(cfg)),
+            "svc_ref_audio": ref,
             "svc_ref_preset_dir": "",
             "uvr": cfg.uvr,
             "rvc": cfg.rvc,
@@ -730,41 +736,48 @@ class NanamiCoverPlugin(PluginBase):
             submitted["svc_ref_audio"] = ""
         if submitted:
             self._store.save(submitted)
+            env_fields = ("app_root", "runner_python", "svc_python", "svc_repo", "svc_cache_dir")
+            if any(key in submitted and submitted[key] != getattr(cfg, key) for key in env_fields):
+                svc.invalidate_probe_cache()
+                svc_setup.invalidate_setup_cache()
+                if "app_root" in submitted and submitted["app_root"] != cfg.app_root:
+                    svc.invalidate_ref_cache()
         if self._runner is None:
             self._runner = CoverRunner(self._store.get)
         self._apply_player_settings()      # 音量改了立刻生效，不用重开会话
-        self._refresh_schema()
         logger.info("nanami_cover: 设置已更新")
 
     def _svc_probe_config(self, values: Any) -> CoverSettings:
         cfg = self._store.get() if self._store else CoverSettings()
         return replace(cfg, **{
             key: str(values.get(key) or "").strip()
-            for key in ("app_root", "svc_python", "svc_repo", "svc_cache_dir", "svc_ref_audio")
+            for key in ("app_root", "runner_python", "svc_python", "svc_repo", "svc_cache_dir", "svc_ref_audio")
             if isinstance(values, dict) and key in values
         })
 
-    def _inspect_svc_setup(self, cfg: CoverSettings) -> dict[str, Any]:
-        root = _installed_root(cfg)
-        return svc_setup.inspect_setup(cfg, root, self._model_dirs(), model_state_fn=_model_state)
+    def _inspect_svc_setup(self, cfg: CoverSettings, *, root=None, force=False, catalog=None) -> dict[str, Any]:
+        root = root if root is not None else _installed_root(cfg)
+        return svc_setup.inspect_setup(
+            cfg, root, self._model_dirs(), model_state_fn=_model_state, force=force, catalog=catalog,
+        )
 
     def _probe_svc(self, values: Any = None) -> dict[str, Any]:
         cfg = self._svc_probe_config(values)
         root = _installed_root(cfg)
-        setup = self._inspect_svc_setup(cfg)
+        catalog = svc.reference_catalog(root)
+        force = isinstance(values, dict) and _as_bool(values.get("force", False))
+        setup = self._inspect_svc_setup(cfg, root=root, force=force, catalog=catalog)
         result = setup["probe"]
         return {"kind": "success" if result["ready"] else "error", "message": result["detail"],
-                "svc": result, "setup": setup, "ref_sources": svc.list_ref_source_dirs(root)}
+                "svc": result, "setup": setup, "ref_sources": svc.list_ref_source_dirs(root, catalog=catalog)}
 
     def _svc_setup_status(self, values: Any = None) -> dict[str, Any]:
-        cfg = self._svc_probe_config(values)
-        root = _installed_root(cfg)
-        setup = self._inspect_svc_setup(cfg)
+        result = self._probe_svc(values)
+        setup = result["setup"]
         msg = "SVC 翻唱环境已全部就绪" if setup["overall_ready"] else (
             f"尚缺 {setup['missing_count']} 项，可点击一键配置" if setup["missing_count"] else setup["probe"]["detail"]
         )
-        return {"kind": "success" if setup["overall_ready"] else "info", "message": msg,
-                "svc": setup["probe"], "setup": setup, "ref_sources": svc.list_ref_source_dirs(root),
+        return {**result, "kind": "success" if setup["overall_ready"] else "info", "message": msg,
                 "downloads": downloads.snapshot()}
 
     def _setup_svc_env(self, values: Any = None) -> dict[str, Any]:
@@ -778,12 +791,12 @@ class NanamiCoverPlugin(PluginBase):
         def save_ref(rel_path: str) -> None:
             if self._store:
                 self._store.save({"svc_ref_audio": rel_path})
-            self._refresh_schema()
+            svc.invalidate_ref_cache()
 
         def on_runtime_ready() -> None:
             if self._runner is not None:
                 self._runner.invalidate_cache()
-            self._refresh_schema()
+            svc.invalidate_ref_cache()
 
         result = svc_setup.start_setup(
             cfg,
@@ -815,7 +828,6 @@ class NanamiCoverPlugin(PluginBase):
             ref_path = svc.display_path(result["path"], root)
             if self._store and _as_bool(values.get("auto_select", True)):
                 self._store.save({"svc_ref_audio": ref_path})
-            self._refresh_schema()
             duration = result["duration_s"]
             return {"kind": "success", "message": f"参考干声已生成（{duration:.1f} 秒）",
                     "ref_path": ref_path, "duration_s": duration}
@@ -947,15 +959,15 @@ class NanamiCoverPlugin(PluginBase):
         threading.Thread(target=tick, name="nanami-cover-progress", daemon=True).start()
 
     # ── 模型：状态 / 下载 / 刷新（设置页那两颗按钮的后端）────────────────
-    def _model_rows(self, values: Any = None) -> list[dict[str, Any]]:
+    def _model_rows(self, values: Any = None, *, cfg=None, root=None, model_dirs=None) -> list[dict[str, Any]]:
         """分离、去混响两个模型现在各是什么状态。
 
         页面文案、按钮动作、日志都读这一份，省得三处各判一次、判出三个结论。
         `values` 是表单当前值（点按钮时宿主会把草稿传过来），没给就用已保存的设置。
         """
-        cfg = self._store.get() if self._store else CoverSettings()
+        cfg = cfg if cfg is not None else (self._store.get() if self._store else CoverSettings())
         picked = values if isinstance(values, dict) else {}
-        dirs = self._model_dirs()
+        dirs = model_dirs if model_dirs is not None else self._model_dirs()
         rows: list[dict[str, Any]] = []
         for label, key, fallback in (
             ("分离模型", "separator_model", getattr(cfg, "separator_model", "")),
@@ -968,7 +980,7 @@ class NanamiCoverPlugin(PluginBase):
             row: dict[str, Any] = {"label": label, "key": key, "model": name, "state": "none"}
             if key == "karaoke_model" and not name.lower().endswith(".ckpt"):
                 available = name in ("duality_mix", "duality_vocals") and _runner_module().duality_available(
-                    _installed_root(cfg),
+                    root if root is not None else _installed_root(cfg),
                 )
                 row.update(builtin=True, state="ok" if available else "missing")
                 rows.append(row)
@@ -986,10 +998,11 @@ class NanamiCoverPlugin(PluginBase):
             rows.append(row)
         return rows
 
-    def _model_status_text(self, values: Any = None) -> str:
+    def _model_status_text(self, values: Any = None, *, cfg=None, root=None, model_dirs=None,
+                           catalog=None, probe=None) -> str:
         """一行给人看的状态；重建页面时现算，所以永远是最新的。"""
         try:
-            rows = self._model_rows(values)
+            rows = self._model_rows(values, cfg=cfg, root=root, model_dirs=model_dirs)
         except Exception:  # noqa: BLE001
             logger.debug("nanami_cover: 读模型状态失败", exc_info=True)
             rows = []
@@ -1020,8 +1033,10 @@ class NanamiCoverPlugin(PluginBase):
         shown = {row["model"] for row in rows if row.get("state") == "downloading"}
         parts.extend(f"{item.model} ⬇ {downloads.describe(item)}"
                      for item in downloads.tasks() if item.running and item.model not in shown)
-        cfg = self._svc_probe_config(values)
-        probe = svc.probe_svc_env(cfg, _installed_root(cfg))
+        if probe is None:
+            cfg = cfg if cfg is not None else self._svc_probe_config(values)
+            root = root if root is not None else _installed_root(cfg)
+            probe = svc.probe_svc_env(cfg, root, catalog=catalog)
         parts.append(f"SVC：{probe['detail']}")
         if probe["ref_ok"] and not probe["ready"]:
             parts.append(f"参考音色：{Path(probe['ref_path']).stem}（{probe['ref_duration_s']:.1f} 秒）")
@@ -1033,10 +1048,14 @@ class NanamiCoverPlugin(PluginBase):
         以前只有重开插件（= 重启应用）才能看到 ⬇ 变 ✓，这按钮就是把那件事
         挪到页面上：动作返回的页面本身也会重建，所以下拉里的记号一起刷新。
         """
-        self._refresh_schema()
+        svc.invalidate_ref_cache()
+        svc.invalidate_probe_cache()
+        svc_setup.invalidate_setup_cache()
+        result = self._probe_svc(values)
         return {
+            **result,
             "kind": "info" if downloads.running_models() else "success",
-            "message": self._model_status_text(values),
+            "message": self._model_status_text(values, probe=result["svc"]),
             "downloads": downloads.snapshot(),
         }
 
@@ -1225,13 +1244,14 @@ def _display_path(path: Path, root: Path) -> str:
         return resolved.as_posix()
 
 
-def _reference_value(cfg: CoverSettings, root: Path) -> str:
+def _reference_value(cfg: CoverSettings, root: Path, *, catalog=None) -> str:
     if cfg.svc_ref_audio:
         return cfg.svc_ref_audio
-    char_ref = svc.resolve_character_ref(cfg.character_name, root) if cfg.character_name else None
+    catalog = catalog if catalog is not None else svc.reference_catalog(root)
+    char_ref = svc.resolve_character_ref(cfg.character_name, root, catalog=catalog)
     if char_ref:
         return char_ref["value"]
-    ref = svc.default_ref_audio(root, character_name=cfg.character_name)
+    ref = svc.default_ref_audio(root, catalog=catalog)
     return svc.display_path(ref, root) if ref else ""
 
 
@@ -1386,20 +1406,12 @@ def _last_user_text(messages: list[dict[str, Any]]) -> str:
     return ""
 
 
-def _separator_options(root, current: str) -> list[dict[str, str]]:
+def _separator_options(root, current: str, model_dirs, progress) -> list[dict[str, str]]:
     try:
-        from pathlib import Path as _P
-
-        module = _runner_module()
-        module.MODEL_DIR_HINTS = _model_dir_hints()
-        return module.separator_model_choices(root, current, progress=downloads.progress_map())
+        return _runner_module().separator_model_choices(root, current, model_dirs=model_dirs, progress=progress)
     except Exception:  # noqa: BLE001
         return [{"value": "vocals_mel_band_roformer.ckpt",
-                 "label": "MelBand Roformer · 最干净 · 慢"}]
-
-
-_SETTINGS_HINT: Any = None
-_MODEL_DIRS_HINT: list[str] = []
+                 "label": "MelBand Roformer | 最干净 | 慢"}]
 
 # 模型名的写法多种多样（带/不带后缀），两种都要认
 _MODEL_SUFFIXES = ("", ".pth", ".ckpt", ".onnx", ".yaml", ".pt")
@@ -1463,37 +1475,17 @@ def _model_state(name: str, dirs: list[str]) -> dict[str, Any]:
     return result
 
 
-def _model_dir_hints() -> list[str]:
-    """模型可能在哪儿（下拉里的"已下载"就是按这些目录判断的）。"""
-    return list(_MODEL_DIRS_HINT) or [str(_app_root() / "data" / "models" / "uvr_models")]
-
-
 def _runner_module():
-    import importlib.util as _u
-    from pathlib import Path as _P
-
-    spec = _u.spec_from_file_location(
-        "cover_runner_sep", _P(__file__).resolve().parent / "runner.py"
-    )
-    module = _u.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    from . import runner
+    return runner
 
 
-def _dereverb_options(root, current: str) -> list[dict[str, str]]:
+def _dereverb_options(root, current: str, model_dirs, progress) -> list[dict[str, str]]:
     try:
-        module = _runner_module()
-        module.MODEL_DIR_HINTS = _model_dir_hints()
-        return module.dereverb_model_choices(root, current, progress=downloads.progress_map())
+        return _runner_module().dereverb_model_choices(root, current, model_dirs=model_dirs, progress=progress)
     except Exception:  # noqa: BLE001
         return [{"value": "dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt",
-                 "label": "Roformer 温和 · 最自然 · 慢"}]
-
-
-def _karaoke_options(root, current: str) -> list[dict[str, str]]:
-    module = _runner_module()
-    module.MODEL_DIR_HINTS = _model_dir_hints()
-    return module.karaoke_model_choices(root, current, progress=downloads.progress_map())
+                 "label": "Roformer 温和 | 最自然 | 慢"}]
 
 
 def _profile(settings, source: str, skip_rvc: bool, pitch_mode: str = "") -> str:
