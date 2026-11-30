@@ -101,36 +101,31 @@ def ffmpeg_bin(system_config: object | None = None) -> str:
     宿主配置（music_cover_ffmpeg_exe）-> PATH -> imageio-ffmpeg 自带的那份副本。
     """
     global _FFMPEG_CACHE
+    svc = _sibling_module("svc.py")
     configured = ""
     if system_config is not None:
         configured = str(getattr(system_config, "music_cover_ffmpeg_exe", "") or "").strip()
-    if configured and Path(configured).is_file():
+    if configured and Path(configured).is_file() and svc.ffmpeg_usable(configured):
         _FFMPEG_CACHE = configured
         return configured
     if _FFMPEG_CACHE and Path(_FFMPEG_CACHE).is_file():
         return _FFMPEG_CACHE
-    found = os.environ.get("SVC_FFMPEG") or ""
-    if found and not Path(found).is_file():
-        found = ""
-    if not found:
-        exe_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
-        for candidate in (
-            Path(sys.executable).resolve().parent / exe_name,
-            Path.cwd() / "data" / "models" / "nanami_cover" / "svc_venv" / exe_name,
-            Path.cwd() / "runtime" / exe_name,
-        ):
-            if candidate.is_file():
-                found = str(candidate.resolve())
-                break
-    if not found:
-        found = shutil.which("ffmpeg") or ""
+    # 统一走 svc.resolve_ffmpeg：逐个候选验版本（>= 4.4），GPT-SoVITS 自带的 n4.3.2 没有 amix normalize，会被跳过
+    found = svc.resolve_ffmpeg(app_root=Path.cwd())
     if not found:
         try:
             import imageio_ffmpeg
 
-            found = imageio_ffmpeg.get_ffmpeg_exe()
+            candidate = imageio_ffmpeg.get_ffmpeg_exe()
+            if svc.ffmpeg_usable(candidate):
+                found = candidate
         except Exception:
-            found = "ffmpeg"
+            found = ""
+    if not found:
+        raise RuntimeError(
+            "找不到可用的 ffmpeg（需要 4.4 及以上版本）。请在设置页点「一键配置 SVC 翻唱环境」，"
+            "运行时包内自带 FFmpeg 8.x；或自行安装新版 ffmpeg 并加入 PATH。"
+        )
     _FFMPEG_CACHE = found
     return found
 

@@ -166,10 +166,46 @@ def _discover_gpt_sovits_dirs(base, watched):
     return found
 
 
+MIN_FFMPEG = (4, 4)
+_FFMPEG_VERSION_CACHE = {}
+
+
+def ffmpeg_version(path):
+    """Return (major, minor) of an ffmpeg binary, or None if it cannot be read. Cached by file stamp."""
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return None
+    key = (str(path), st.st_size, st.st_mtime_ns)
+    if key in _FFMPEG_VERSION_CACHE:
+        return _FFMPEG_VERSION_CACHE[key]
+    version = None
+    try:
+        done = subprocess.run([str(path), "-version"], capture_output=True, text=True,
+                              errors="replace", timeout=8, **_windows_flags())
+        head = (done.stdout or "").splitlines()[0] if done.stdout else ""
+        m = re.search(r"version\s+[nN]?(\d+)\.(\d+)", head)
+        if m:
+            version = (int(m.group(1)), int(m.group(2)))
+        elif re.search(r"version\s+(N-|git-|\d{4}-\d{2}-\d{2})", head):
+            version = (99, 0)  # nightly / git builds are always recent enough
+    except (OSError, subprocess.SubprocessError, IndexError):
+        version = None
+    _FFMPEG_VERSION_CACHE[key] = version
+    return version
+
+
+def ffmpeg_usable(path):
+    """The mix pipeline needs amix=normalize (ffmpeg >= 4.4). Reject older builds such as GPT-SoVITS' n4.3.2."""
+    version = ffmpeg_version(path)
+    return version is not None and version >= MIN_FFMPEG
+
+
 def resolve_ffmpeg(python=None, app_root=None):
+    """Pick the first ffmpeg that is new enough (>= 4.4, needed for amix normalize / rubberband flow)."""
     exe_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
     env_ff = os.environ.get("SVC_FFMPEG", "").strip()
-    if env_ff and Path(env_ff).is_file():
+    if env_ff and Path(env_ff).is_file() and ffmpeg_usable(env_ff):
         return str(Path(env_ff).resolve())
     roots = []
     if python:
@@ -183,16 +219,16 @@ def resolve_ffmpeg(python=None, app_root=None):
         INSTALL_ROOT / MODEL_ROOT / "svc_venv",
         INSTALL_ROOT / "runtime",
     ))
+    for gsv in discover_gpt_sovits_dirs(base):
+        roots.extend((gsv / "runtime", gsv))
     for folder in dict.fromkeys(roots):
         candidate = folder / exe_name
-        if candidate.is_file():
+        if candidate.is_file() and ffmpeg_usable(candidate):
             return str(candidate.resolve())
-    for gsv in discover_gpt_sovits_dirs(base):
-        for folder in (gsv / "runtime", gsv):
-            candidate = folder / exe_name
-            if candidate.is_file():
-                return str(candidate.resolve())
-    return shutil.which("ffmpeg") or ""
+    found = shutil.which("ffmpeg") or ""
+    if found and ffmpeg_usable(found):
+        return found
+    return ""
 
 
 def _venv_base_available(python):
