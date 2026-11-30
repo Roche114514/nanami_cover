@@ -35,7 +35,12 @@ from .player import Player, PygameBackend
 from .queue import CoverQueue, STATE_QUEUED
 from .sep_runner import validate_overlap
 
-logger = logging.getLogger(__name__)
+try:  # 规范 12：插件日志走 SDK 门面
+    from sdk.logging import get_logger as _sdk_get_logger
+
+    logger = _sdk_get_logger(__name__, plugin_id="community.nanami.cover")
+except Exception:  # noqa: BLE001  # 子进程/独立运行时没有 sdk
+    logger = logging.getLogger(__name__)
 
 PLUGIN_ID = "community.nanami.cover"
 PLUGIN_DESCRIPTION = (
@@ -1607,47 +1612,18 @@ def _no_window() -> dict[str, Any]:
     return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
 
 
-def _bridge_token() -> str:
-    """找出 bridge 的鉴权 token。
-
-    优先环境变量（宿主启动聊天进程时会传 `SHINSEKAI_MEMORY_SERVICE_TOKEN`）；
-    拿不到就从 frontend_bridge 的命令行里读 `--auth-token`——同机同用户，
-    本来就在自己的进程表里（比让页面猜要靠谱）。
-    """
-    token = str(os.environ.get("SHINSEKAI_MEMORY_SERVICE_TOKEN") or "").strip()
-    if token:
-        return token
-    if os.name != "nt":
-        return ""
-    try:
-        script = (
-            "Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe'\" | "
-            "ForEach-Object { if ($_.CommandLine -match 'frontend_bridge\.py') { $_.CommandLine } }"
-        )
-        done = subprocess.run(["powershell", "-NoProfile", "-Command", script],
-                              capture_output=True, text=True, timeout=30, **_no_window())
-        found = re.search(r"--auth-token\s+(\S+)", done.stdout or "")
-        return found.group(1) if found else ""
-    except Exception:  # noqa: BLE001
-        logger.debug("nanami_cover: 读 bridge token 失败", exc_info=True)
-        return ""
-
-
 def _write_runtime_hint(code_dir: Path) -> None:
     """把页面用得上的信息写进 `web/runtime.json`。
 
     为什么需要它：iframe 里发不出自定义请求头，而宿主的**写接口**要求 token
     （读接口对本机是放行的，所以页面能看 queue.json，一点切歌就 403）。
-    bridge 的 token 由宿主通过环境变量交给聊天进程，这里取出来放在页面同目录，
-    页面读它再带上 —— 文件只在本机可读（localhost 路由）。
-
-    写失败就算了：页面会退回"靠 cookie"那条路，实在不行还能在聊天里说「切歌」。
+    出于安全，插件不读取、不落盘宿主的鉴权 token（也不读取其他进程的命令行）：
+    页面依赖同源 cookie 或宿主在 URL 里传入的 token；拿不到时，还能在聊天里说「切歌」。
     """
-    token = _bridge_token()
     ui_route = f"/api/plugins/{PLUGIN_ID}/ui"
     payload = {"skipRoute": SKIP_ROUTE, "uiRoute": ui_route,
                "actionBase": f"{ui_route}/cover_settings/actions",
-               "configRoute": f"{ui_route}/cover_settings/config", "token": token}
+               "configRoute": f"{ui_route}/cover_settings/config"}
     try:
         target = Path(code_dir) / "web" / "runtime.json"
         target.parent.mkdir(parents=True, exist_ok=True)

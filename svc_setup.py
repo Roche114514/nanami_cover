@@ -18,7 +18,12 @@ import requests
 
 from . import downloads, svc
 
-logger = logging.getLogger(__name__)
+try:  # 规范 12：插件日志走 SDK 门面
+    from sdk.logging import get_logger as _sdk_get_logger
+
+    logger = _sdk_get_logger(__name__, plugin_id="community.nanami.cover")
+except Exception:  # noqa: BLE001  # 子进程/独立运行时没有 sdk
+    logger = logging.getLogger(__name__)
 
 MODELSCOPE_SVC_REPO = "Roche233/nanami-cover-svc"
 MODELSCOPE_SVC_BASE = f"https://modelscope.cn/models/{MODELSCOPE_SVC_REPO}/resolve/master"

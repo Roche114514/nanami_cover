@@ -33,7 +33,12 @@ from typing import Any, Callable
 from . import svc
 from .sep_runner import validate_overlap
 
-logger = logging.getLogger(__name__)
+try:  # 规范 12：插件日志走 SDK 门面
+    from sdk.logging import get_logger as _sdk_get_logger
+
+    logger = _sdk_get_logger(__name__, plugin_id="community.nanami.cover")
+except Exception:  # noqa: BLE001  # 子进程/独立运行时没有 sdk
+    logger = logging.getLogger(__name__)
 
 # "唱一首 X" / "给我唱 X" / "来首 X" —— 只有在**这一轮用户这句**里出现才算
 # 只认"动词 + 量词"的完整形态：唱一首 / 来首 / 点个……

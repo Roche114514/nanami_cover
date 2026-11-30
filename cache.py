@@ -22,7 +22,12 @@ import time
 from pathlib import Path
 from typing import Any, Iterable
 
-logger = logging.getLogger(__name__)
+try:  # 规范 12：插件日志走 SDK 门面
+    from sdk.logging import get_logger as _sdk_get_logger
+
+    logger = _sdk_get_logger(__name__, plugin_id="community.nanami.cover")
+except Exception:  # noqa: BLE001  # 子进程/独立运行时没有 sdk
+    logger = logging.getLogger(__name__)
 
 
 def normalize(text: str) -> str:

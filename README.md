@@ -71,3 +71,13 @@
 ## 素材与许可
 
 请使用你有权处理的音源、参考干声和换声模型，并遵守各第三方组件与模型的许可。[免责声明](DISCLAIMER.md)
+
+## 依赖体积、硬件与外部行为说明
+
+- **硬件**：翻唱流水线建议 NVIDIA GPU（实测 8 GB 显存可运行）；常驻推理进程会占用约 1~3 GB 显存，宿主退出时会被回收。无 GPU 时速度会明显变慢。
+- **下载体积**：分离/去混响/换声模型与运行环境合计数 GB（含 torch），由「一键配置 SVC 环境」按需下载到流水线安装目录与 HuggingFace 缓存，不进入插件仓库。插件本体依赖只有 `pygame`。
+- **网络访问**：默认通过 B 站公开接口搜索并取流（不需要登录 Cookie）；模型从 HuggingFace 等源下载。
+- **外部命令**：以子进程调用 ffmpeg、yt-dlp、audio-separator、rvc-python 及插件自带的推理 worker；在 Windows 上会用 PowerShell 查询并清理**本插件自己遗留的**推理进程（命令行含 `nanami_cover` 的），不触碰宿主进程。
+- **动态补丁**：`svc_worker.py` 在推理 worker 子进程（不是宿主进程）内用 `exec` 对 Seed-VC 的注意力函数做源码级补丁，API 变化时会报错并回退，不影响宿主。
+- **鉴权 token**：插件不读取也不保存宿主的鉴权 token。
+- **运行时文件**：设置与缓存写入宿主数据目录 `data/nanami_cover/`；`web/queue.json`、`web/downloads.json`、`web/runtime.json` 是供页面（iframe）轮询的运行时快照，已被 `.gitignore` 忽略。
