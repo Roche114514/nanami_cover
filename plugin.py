@@ -62,7 +62,7 @@ PLUGIN_DESCRIPTION = (
 
 class NanamiCoverPlugin(PluginBase):
     plugin_id = PLUGIN_ID
-    plugin_version = "0.9.1"
+    plugin_version = "0.9.2"
     plugin_name = "七海千秋 · 唱歌"
 
     def __init__(self) -> None:
@@ -1637,7 +1637,7 @@ def _append_system(messages: list[dict[str, Any]], text: str) -> None:
     messages.insert(index, {"role": "system", "content": text})
 
 
-_SKIP_RE = __import__("re").compile(r"切歌|别唱了|不要唱了|停一下歌|下一首|跳过这首|换一首")
+_SKIP_RE = re.compile(r"切歌|别唱了|不要唱了|停一下歌|下一首|跳过这首|换一首")
 
 
 def _skip_requested(messages: list[dict[str, Any]]) -> bool:

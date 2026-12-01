@@ -87,29 +87,58 @@ def patch_attention():
     """Drop the SDPA mask only when the entire noncausal input is valid context."""
     from modules import diffusion_transformer as dit
 
-    def replace(fn, old, new):
-        source = textwrap.dedent(inspect.getsource(fn))
-        if source.count(old) != 1:
-            raise ValueError(f"Seed-VC API 已变化：{fn.__qualname__}")
-        scope = {}
-        exec(compile(source.replace(old, new), inspect.getfile(fn), "exec"), vars(dit), scope)
-        return functools.update_wrapper(scope[fn.__name__], fn)
+    if getattr(dit, "_nanami_attention_patched", False):
+        return
 
-    dit._nanami_full_context = object()
-    di_forward = replace(
+    def require_source(fn, needle):
+        source = textwrap.dedent(inspect.getsource(fn))
+        if source.count(needle) != 1:
+            raise ValueError(f"Seed-VC API 已变化：{fn.__qualname__}")
+        return source
+
+    dit_source = require_source(
         dit.DiT.forward,
         "x_mask_expanded = x_mask[:, None, :].repeat(1, 1, x_in.size(1), 1) if not self.is_causal else None",
-        "if not self.training and not self.is_causal and bool((x_lens == T).all()):\n"
-        "        x_mask_expanded = _nanami_full_context\n"
-        "    else:\n"
-        "        x_mask_expanded = x_mask[:, None, :].repeat(1, 1, x_in.size(1), 1) if not self.is_causal else None",
     )
-    transformer_forward = replace(
-        dit.Transformer.forward,
-        "if mask is None: # in case of non-causal model",
-        "if mask is _nanami_full_context:\n        mask = None\n    elif mask is None:",
-    )
-    dit.DiT.forward, dit.Transformer.forward = di_forward, transformer_forward
+    if dit_source.count("self.is_causal") != 1:
+        raise ValueError(f"Seed-VC API 已变化：{dit.DiT.forward.__qualname__}")
+    require_source(dit.Transformer.forward, "if mask is None: # in case of non-causal model")
+    require_source(dit.Attention.forward, "F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=0.0)")
+
+    full_context = object()
+    orig_dit_forward = dit.DiT.forward
+    orig_transformer_forward = dit.Transformer.forward
+    orig_attention_forward = dit.Attention.forward
+
+    @functools.wraps(orig_dit_forward)
+    def dit_forward(self, x, prompt_x, x_lens, *args, **kwargs):
+        if not self.training and not self.is_causal and bool((x_lens == x.size(2)).all()):
+            self.is_causal = True
+            self.transformer._nanami_drop_mask = True
+            try:
+                return orig_dit_forward(self, x, prompt_x, x_lens, *args, **kwargs)
+            finally:
+                self.transformer._nanami_drop_mask = False
+                self.is_causal = False
+        return orig_dit_forward(self, x, prompt_x, x_lens, *args, **kwargs)
+
+    @functools.wraps(orig_transformer_forward)
+    def transformer_forward(self, x, c, input_pos=None, mask=None, *args, **kwargs):
+        if mask is None and getattr(self, "_nanami_drop_mask", False):
+            mask = full_context
+        return orig_transformer_forward(self, x, c, input_pos, mask, *args, **kwargs)
+
+    @functools.wraps(orig_attention_forward)
+    def attention_forward(self, x, freqs_cis, mask, *args, **kwargs):
+        if mask is full_context:
+            mask = None
+        return orig_attention_forward(self, x, freqs_cis, mask, *args, **kwargs)
+
+    dit.DiT.forward = dit_forward
+    dit.Transformer.forward = transformer_forward
+    dit.Attention.forward = attention_forward
+    dit._nanami_full_context = full_context
+    dit._nanami_attention_patched = True
 
 
 def find_islands(audio):

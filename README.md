@@ -1,6 +1,6 @@
 # 七海千秋 · 唱歌（nanami_cover）
 
-**v0.9.1 · 一键 SVC 翻唱与实时歌词**
+**v0.9.2 · 一键 SVC 翻唱与实时歌词**
 
 适用于 2.6.0 及以上版本的 [Shinsekai（新世界）](https://github.com/RachelForster/Shinsekai)。
 
@@ -79,6 +79,6 @@
 - **下载体积**：分离/去混响/换声模型与运行环境合计数 GB（含 torch），由「一键配置 SVC 环境」按需下载到流水线安装目录与 HuggingFace 缓存，不进入插件仓库。插件本体依赖只有 `pygame`。
 - **网络访问**：默认通过 B 站公开接口搜索并取流（不需要登录 Cookie）；模型从 HuggingFace 等源下载；开启「实时显示歌词」时按需访问网易云音乐、酷狗音乐、LRCLIB 公开歌词接口（无需登录，可在设置中关闭），优先读取本地同名 `.lrc`/`.srt`/`.vtt` 歌词文件。
 - **外部命令**：以子进程调用 ffmpeg、yt-dlp、audio-separator、rvc-python 及插件自带的推理 worker；在 Windows 上会用 PowerShell 查询并清理**本插件自己遗留的**推理进程（命令行含 `nanami_cover` 的），不触碰宿主进程。
-- **动态补丁**：`svc_worker.py` 在推理 worker 子进程（不是宿主进程）内用 `exec` 对 Seed-VC 的注意力函数做源码级补丁，API 变化时会报错并回退，不影响宿主。
+- **注意力封装**：`svc_worker.py` 在推理 worker 子进程（不是宿主进程）内通过普通 Python 函数封装优化 Seed-VC 非因果全上下文场景的 SDPA 注意力掩码（不使用 `exec`/`compile`），API 变化时会报错并回退，不影响宿主。
 - **鉴权 token**：插件不读取也不保存宿主的鉴权 token。
 - **运行时文件**：设置与缓存写入宿主数据目录 `data/nanami_cover/`；歌词缓存写入成品同目录的 `.lyrics.json`；`web/queue.json`、`web/downloads.json`、`web/runtime.json` 是供页面（iframe）轮询的运行时快照，已被 `.gitignore` 忽略。
