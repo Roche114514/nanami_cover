@@ -27,10 +27,22 @@ from typing import Any
 
 from sdk.plugin import PluginBase
 
-from .cover import CoverJob, CoverRunner, CoverSettings, SettingsStore, sing_query_of
+from .cover import (
+    CoverJob, CoverRunner, CoverSettings, SettingsStore,
+    character_aliases, match_character_name, parse_sing_request, sing_query_of,
+)
 from .cover import _SVC_KEYS, _conversion_engine, _looks_like_path, wants_original_pitch
 from .cache import CoverCache
 from . import downloads, svc, svc_setup
+from .lyrics import (
+    HostLyricAdapter,
+    LyricDisplayController,
+    calibrate_offset,
+    fetch_lyrics,
+    load_lyrics,
+    save_lyrics,
+    sidecar_lyrics_path,
+)
 from .player import Player, PygameBackend
 from .queue import CoverQueue, STATE_QUEUED
 from .sep_runner import validate_overlap
@@ -50,7 +62,7 @@ PLUGIN_DESCRIPTION = (
 
 class NanamiCoverPlugin(PluginBase):
     plugin_id = PLUGIN_ID
-    plugin_version = "0.9.0"
+    plugin_version = "0.9.1"
     plugin_name = "七海千秋 · 唱歌"
 
     def __init__(self) -> None:
@@ -68,6 +80,8 @@ class NanamiCoverPlugin(PluginBase):
         self._last_title: str = ""
         self._last_submit_at: float = 0.0
         self._handled_message: str = ""
+        self._session_characters: tuple[str, ...] = ()
+        self._lyrics: LyricDisplayController = LyricDisplayController(HostLyricAdapter())
 
     @property
     def plugin_description(self) -> str:
@@ -91,7 +105,7 @@ class NanamiCoverPlugin(PluginBase):
         self._runner = CoverRunner(lambda: self._store.get())
         self._queue = CoverQueue(snapshot_path=code_dir / "web" / "queue.json")
         self._cache = CoverCache(state_root / "cache.json", max_entries=60)
-        self._player = _shared_player(self._write_snapshot_safe)
+        self._player = _shared_player(self._write_snapshot_safe, on_tick=self._on_player_tick)
 
         logger.info("nanami_cover: 内置播放器就绪（%s）", type(self._player).__name__)
         self._apply_player_settings()
@@ -105,10 +119,18 @@ class NanamiCoverPlugin(PluginBase):
 
     def _on_init_chat(self, context) -> None:
         _cleanup_stale_runners()
+        names = tuple(
+            str(n).strip()
+            for n in (getattr(context, "character_names", None) or ())
+            if str(n).strip()
+        )
+        if names:
+            self._session_characters = names
         try:
             self._ensure_player().stop()   # 上一次会话的声音清掉
         except Exception:  # noqa: BLE001
             logger.debug("nanami_cover: 清理旧播放失败", exc_info=True)
+        self._lyrics.reset()
         self._start_playback_ticker()
         if self._queue is not None:
             self._queue.update("", stage="")  # 触发一次快照写入（页面第一次打开就有内容）
@@ -140,6 +162,10 @@ class NanamiCoverPlugin(PluginBase):
                 self._player.stop()
         except Exception:  # noqa: BLE001
             logger.debug("nanami_cover: 停播放器失败", exc_info=True)
+        try:
+            self._lyrics.reset()
+        except Exception:  # noqa: BLE001
+            logger.debug("nanami_cover: 清理歌词状态失败", exc_info=True)
 
     # ── 对话入口 ①：从用户那句话里认出来 ───────────────────────────────
     def _on_before_chat(self, context: Any) -> None:
@@ -152,7 +178,11 @@ class NanamiCoverPlugin(PluginBase):
                                "（他把这一首切了。你只需要一句话带过去——就说好、或者问他要听哪首，别解释播放机制。）")
             return
 
-        title, fingerprint = _pick_song(context.messages)
+        if getattr(self, "_player", None) is not None and self._player.pending() > 0:
+            self._lyrics.notify_user_chat(settings.lyrics_chat_cooldown)
+
+        roster = self._runtime_character_records()
+        title, matched_singer, fingerprint = _pick_song(context.messages, roster)
         if not title:
             return
         if fingerprint and fingerprint == self._handled_message:
@@ -164,22 +194,31 @@ class NanamiCoverPlugin(PluginBase):
         # 防抖 20 秒：以前写的是"同一首永久忽略"，导致过一会儿再点同一首毫无反应
         if title == self._last_title and time.time() - self._last_submit_at < 20.0:
             return
+        explicit_singer = bool(matched_singer)
+        singer = matched_singer or self._default_singer(settings)
         source = "local" if _looks_like_path(title) else settings.source
         if wants_original_pitch(str(context.messages[-1].get("content") or "")) or wants_original_pitch(title):
             title = re.sub(r"(原调|原key|不要移调|别移调|别降调|保留原调)", "", title, flags=re.I).strip() or title
-            accepted, note = self._submit(title, source, pitch_mode="off")
+            accepted, note = self._submit(title, source, pitch_mode="off",
+                                          singer=singer, explicit_singer=explicit_singer)
         else:
-            accepted, note = self._submit(title, source)
+            accepted, note = self._submit(title, source, singer=singer, explicit_singer=explicit_singer)
         self._started_turn = title
         self._last_title = title
         self._last_submit_at = time.time()
         if accepted:
-            logger.info("nanami_cover: %s", note)
-            _append_system(
-                context.messages,
-                "（他点了一首歌：《" + title + "》。你已经答应下来了——这一轮只用一句话应下来，"
-                "别承诺要多长时间，也别说做不到。真正做好还要一会儿。）",
-            )
+            logger.info("nanami_cover: %s (singer=%s)", note, singer)
+            if len(self._session_characters) > 1 or explicit_singer:
+                prompt_note = (
+                    f"（他点了一首歌让{singer}唱：《{title}》。由{singer}用一句话应下来——"
+                    "别承诺要多长时间，也别说做不到。真正做好还要一会儿。）"
+                )
+            else:
+                prompt_note = (
+                    f"（他点了一首歌：《{title}》。你已经答应下来了——这一轮只用一句话应下来，"
+                    "别承诺要多长时间，也别说做不到。真正做好还要一会儿。）"
+                )
+            _append_system(context.messages, prompt_note)
         else:
             logger.warning("nanami_cover: 没进队列：%s", note)
 
@@ -189,22 +228,39 @@ class NanamiCoverPlugin(PluginBase):
         if settings is None or self._runner is None:
             return
 
-        def sing_cover(query: str, source: str = "", pick_index: int = 0, skip_rvc: bool = False) -> str:
-            """点一首歌让她翻唱。会立刻返回，几分钟后成品会自己出现在聊天里。
+        def sing_cover(
+            query: str,
+            singer: str = "",
+            source: str = "",
+            pick_index: int = 0,
+            skip_rvc: bool = False,
+        ) -> str:
+            """点一首歌让指定角色（或当前角色）翻唱。会立刻返回，几分钟后成品会自己出现在聊天里。
 
             Args:
                 query: 歌名、BV 号或音频直链。
+                singer: 指定演唱的角色名（多人对话时可填）；留空用当前对话角色。
                 source: 音源，local / bilibili / youtube；留空用插件设置。
                 pick_index: 搜索结果里选第几个（0 起）。
                 skip_rvc: 传 true 表示这次只想试听、跳过换声；不传就跟插件设置里的开关走。
             """
+            raw_singer = str(singer or "").strip()
+            roster = self._runtime_character_records()
+            if raw_singer:
+                resolved = match_character_name(raw_singer, roster) or raw_singer
+                explicit = True
+            else:
+                resolved = self._default_singer(settings)
+                explicit = False
             accepted, note = self._submit(
                 str(query or ""),
                 source or settings.source,
                 pick_index=int(pick_index or 0),
                 skip_rvc=True if skip_rvc else None,
+                singer=resolved,
+                explicit_singer=explicit,
             )
-            return _json({"accepted": accepted, "note": note})
+            return _json({"accepted": accepted, "note": note, "singer": resolved})
 
         def skip_song() -> str:
             """切歌：立刻停掉正在放的那首，接着放队列里的下一首。"""
@@ -220,6 +276,151 @@ class NanamiCoverPlugin(PluginBase):
         )
 
     # ── 统一入口：入队（顺带把排队情况告诉她/用户）──────────────────────
+    def _runtime_character_records(self) -> list[dict[str, Any]]:
+        """收集宿主配置、当前会话与舞台上的角色信息及无歧义别名表。"""
+        records_by_name: dict[str, dict[str, Any]] = {}
+        stage_names: set[str] = set()
+        rt = None
+        try:
+            from application.runtime.context import try_get_app_runtime
+
+            rt = try_get_app_runtime()
+        except Exception:  # noqa: BLE001
+            rt = None
+
+        if rt is not None:
+            ui = getattr(rt, "ui_update_manager", None)
+            sink = getattr(ui, "_sink", None) if ui else None
+            if sink is not None and hasattr(sink, "snapshot"):
+                try:
+                    snap = sink.snapshot() or {}
+                    for sp in snap.get("sprites") or ():
+                        if isinstance(sp, dict):
+                            cname = str(sp.get("characterName") or sp.get("label") or "").strip()
+                            if cname:
+                                stage_names.add(cname)
+                    active_speaker = str(snap.get("characterName") or "").strip()
+                    if active_speaker:
+                        stage_names.add(active_speaker)
+                except Exception:  # noqa: BLE001
+                    pass
+
+            cfg_root = getattr(rt, "config", None)
+            cfg_obj = getattr(cfg_root, "config", cfg_root) if cfg_root else None
+            for ch in (getattr(cfg_obj, "characters", None) or ()):
+                name = str(getattr(ch, "name", "") or "").strip()
+                if not name:
+                    continue
+                prefix = str(getattr(ch, "sprite_prefix", "") or "").strip()
+                ref_audio = str(getattr(ch, "refer_audio_path", "") or "").strip()
+                voice_paths: list[str] = []
+                if ref_audio:
+                    voice_paths.append(ref_audio)
+                for sp in (getattr(ch, "sprites", None) or ()):
+                    vp = sp.get("voice_path") if isinstance(sp, dict) else getattr(sp, "voice_path", "")
+                    if str(vp or "").strip():
+                        voice_paths.append(str(vp).strip())
+                records_by_name[name] = {
+                    "name": name,
+                    "prefix": prefix,
+                    "voice_paths": voice_paths,
+                    "in_session": (name in self._session_characters) or (name in stage_names),
+                    "raw_aliases": character_aliases(name, extra_aliases=[prefix] if prefix else ()),
+                }
+
+        for cname in (*self._session_characters, *stage_names):
+            if cname and cname not in records_by_name:
+                records_by_name[cname] = {
+                    "name": cname,
+                    "prefix": "",
+                    "voice_paths": [],
+                    "in_session": True,
+                    "raw_aliases": character_aliases(cname),
+                }
+
+        alias_owners: dict[str, set[str]] = {}
+        for rec in records_by_name.values():
+            for alias in rec["raw_aliases"]:
+                alias_owners.setdefault(alias.casefold(), set()).add(rec["name"])
+
+        out: list[dict[str, Any]] = []
+        for rec in records_by_name.values():
+            unique_aliases = [
+                a for a in rec["raw_aliases"]
+                if a.casefold() == rec["name"].casefold() or len(alias_owners.get(a.casefold(), ())) == 1
+            ]
+            out.append({**rec, "aliases": unique_aliases})
+        return out
+
+    def _default_singer(self, settings: CoverSettings) -> str:
+        """推断当前轮次默认唱歌角色：单人对话用该角色，多人对话看当前舞台/主说话人，否则回退设置。"""
+        if len(self._session_characters) == 1:
+            return self._session_characters[0]
+        try:
+            from application.runtime.context import try_get_app_runtime
+
+            rt = try_get_app_runtime()
+            ui = getattr(rt, "ui_update_manager", None) if rt else None
+            sink = getattr(ui, "_sink", None) if ui else None
+            snap = sink.snapshot() if (sink is not None and hasattr(sink, "snapshot")) else {}
+        except Exception:  # noqa: BLE001
+            snap = {}
+
+        if isinstance(snap, dict):
+            speaker = str(snap.get("characterName") or "").strip()
+            if speaker and (not self._session_characters or speaker in self._session_characters):
+                return speaker
+            for sp in reversed(snap.get("sprites") or ()):
+                if isinstance(sp, dict):
+                    cname = str(sp.get("characterName") or sp.get("label") or "").strip()
+                    if cname and (not self._session_characters or cname in self._session_characters):
+                        return cname
+
+        if self._session_characters:
+            return self._session_characters[0]
+        return settings.character_name
+
+    def _resolve_singer_ref(
+        self,
+        singer: str,
+        explicit_singer: bool,
+        raw_ref: str,
+        root: Path,
+    ) -> tuple[str, str]:
+        """按演唱角色解析 SVC 参考干声路径与展示标签。"""
+        if raw_ref and not explicit_singer:
+            ref_path = svc.resolve_ref_audio(raw_ref, root, character_name=singer)
+            ref = svc.display_path(ref_path, root) if ref_path else ""
+            label = svc.ref_display_label(raw_ref, root, character_name=singer)
+            return ref, label
+
+        catalog = svc.reference_catalog(root)
+        records = {rec["name"]: rec for rec in self._runtime_character_records()}
+        rec = records.get(singer) or {}
+        selectors: list[str] = []
+        for cand in (singer, rec.get("prefix", "")):
+            if cand and cand not in selectors:
+                selectors.append(cand)
+        for vp in rec.get("voice_paths") or ():
+            parent = Path(vp).parent.name
+            if parent and parent not in selectors:
+                selectors.append(parent)
+
+        for sel in selectors:
+            found = svc.resolve_character_ref(sel, root, catalog=catalog)
+            if found and found.get("path"):
+                return svc.display_path(found["path"], root), singer
+
+        for vp in rec.get("voice_paths") or ():
+            cand_path = svc.rooted_path(vp, root)
+            if cand_path.is_file() and _audio_seconds(str(cand_path)) >= 1.0:
+                return svc.display_path(cand_path, root), singer
+
+        ref_path = svc.resolve_ref_audio(raw_ref, root, character_name=singer, catalog=catalog)
+        ref = svc.display_path(ref_path, root) if ref_path else ""
+        label = singer or svc.ref_display_label(raw_ref, root, character_name=singer)
+        return ref, label
+
     def _submit(
         self,
         title: str,
@@ -231,6 +432,8 @@ class NanamiCoverPlugin(PluginBase):
         conversion_engine: str = "",
         svc_ref_audio: str | None = None,
         bypass_cache: bool = False,
+        singer: str = "",
+        explicit_singer: bool = False,
     ) -> tuple[bool, str]:
         settings = self._store.get() if self._store else None
         if settings is None or self._queue is None or self._runner is None:
@@ -239,32 +442,34 @@ class NanamiCoverPlugin(PluginBase):
         if not title:
             return False, "没说唱哪首"
 
+        effective_singer = str(singer or "").strip() or self._default_singer(settings)
         effective_skip_rvc = settings.skip_rvc if skip_rvc is None else skip_rvc
         engine = _conversion_engine(conversion_engine, settings.conversion_engine)
         root = _installed_root(settings)
         raw_ref = settings.svc_ref_audio if svc_ref_audio is None else svc_ref_audio
         ref = raw_ref
         if engine == "svc" and not effective_skip_rvc:
-            ref_path = svc.resolve_ref_audio(raw_ref, root, character_name=settings.character_name)
-            ref = svc.display_path(ref_path, root) if ref_path else ""
+            ref, voice_label = self._resolve_singer_ref(effective_singer, explicit_singer, raw_ref, root)
+        elif effective_skip_rvc:
+            voice_label = ""
+        else:
+            voice_label = Path(settings.rvc_model).stem
         settings = replace(settings, conversion_engine=engine, svc_ref_audio=ref, skip_rvc=effective_skip_rvc)
-        voice_label = "" if effective_skip_rvc else (
-            svc.ref_display_label(raw_ref, root, character_name=settings.character_name)
-            if engine == "svc" else Path(settings.rvc_model).stem
-        )
         profile = _profile(settings, source, effective_skip_rvc, pitch_mode)
         keys = CoverCache.keys_for(title, source)
         if settings.cache and not bypass_cache and self._cache is not None:
             hit = self._cache.lookup(keys, profile)
             if hit:
                 output = str(hit.get("output") or "")
-                logger.info("nanami_cover: 缓存命中《%s》→ %s", title, output)
+                logger.info("nanami_cover: 缓存命中《%s》→ %s (singer=%s)", title, output, effective_singer)
                 self._queue.record_replay(title=title, source=source, output=output,
                                           engine=engine, voice_label=voice_label)
                 display = str(hit.get("title") or title)
                 self._deliver(CoverJob(query=title, source=source, pick_index=0,
                                        skip_rvc=effective_skip_rvc,
                                        final=output, job_dir=str(Path(output).parent),
+                                       lyrics_path=str(hit.get("lyrics_path") or ""),
+                                       singer=effective_singer,
                                        title_hint=display))
                 return True, f"《{title}》唱过，直接放给你听"
 
@@ -277,6 +482,7 @@ class NanamiCoverPlugin(PluginBase):
                 # 交付前把 B 站原标题补上：日志里已经抓到过，晚一步就只剩 BV 号可显示
                 if not job.title_hint:
                     job.title_hint = self._titles.get(item_id, "")
+                job.singer = job.singer or effective_singer
                 outcome["job"] = job
                 try:
                     self._deliver(job)
@@ -310,7 +516,8 @@ class NanamiCoverPlugin(PluginBase):
                     bvid = _bvid_in(job.job_dir or job.final)
                     if bvid:
                         extra.append(f"bvid:{bvid.upper()}")
-                    self._cache.store([*keys, *extra], profile, job.final, title=title, source=source)
+                    self._cache.store([*keys, *extra], profile, job.final, title=title, source=source,
+                                      lyrics_path=job.lyrics_path, singer=effective_singer)
                 return True, f"成品：{job.final}"
             error = getattr(job, "error", "") or "没出成品"
             return False, str(error)[:180]
@@ -600,6 +807,9 @@ class NanamiCoverPlugin(PluginBase):
                     {"key": "deliver_audio", "label": "做完推回聊天", "type": "checkbox",
                      "defaultValue": current.deliver_audio,
                      "description": "当成她的语音发出来，不是只给个文件路径。"},
+                    {"key": "lyrics_enabled", "label": "实时显示歌词", "type": "checkbox",
+                     "defaultValue": current.lyrics_enabled,
+                     "description": "放歌时在对话框极简两行实时显示歌词；聊天时自动让位到立绘气泡。"},
                     {"key": "player_volume", "label": "播放音量", "type": "number",
                      "defaultValue": cfg.player_volume, "min": 0, "max": 1, "step": 0.05,
                      "description": "内置播放器，0–1"},
@@ -677,6 +887,7 @@ class NanamiCoverPlugin(PluginBase):
             "source": cfg.source,
             "pick_index": cfg.pick_index,
             "deliver_audio": cfg.deliver_audio,
+            "lyrics_enabled": cfg.lyrics_enabled,
             "cache": cfg.cache,
             "player_volume": cfg.player_volume,
             "player_autoplay": cfg.player_autoplay,
@@ -715,6 +926,7 @@ class NanamiCoverPlugin(PluginBase):
             "source": str(values.get("source") or "bilibili").strip().lower(),
             "pick_index": int(_num("pick_index", 0, 0, 7)),
             "deliver_audio": _bool("deliver_audio", True),
+            "lyrics_enabled": _bool("lyrics_enabled", True),
             "cache": _bool("cache", True),
             "player_volume": _num_clamp(values.get("player_volume"), 0.9),
             "player_autoplay": _bool("player_autoplay", True),
@@ -846,6 +1058,9 @@ class NanamiCoverPlugin(PluginBase):
         source = str(values.get("source") or "").strip().lower()
         if source not in ("local", "bilibili", "youtube"):
             source = "local" if _looks_like_path(query) else cfg.source
+        raw_singer = str(values.get("singer") or "").strip()
+        roster = self._runtime_character_records()
+        singer = (match_character_name(raw_singer, roster) or raw_singer) if raw_singer else self._default_singer(cfg)
         accepted, note = self._submit(
             query, source, pick_index=cfg.pick_index,
             conversion_engine=str(values.get("conversion_engine") or "").strip(),
@@ -853,6 +1068,8 @@ class NanamiCoverPlugin(PluginBase):
             pitch_mode=str(values.get("pitch_mode") or "").strip().lower(),
             skip_rvc=_as_bool(values["skip_rvc"]) if values.get("skip_rvc") is not None else None,
             bypass_cache=_as_bool(values.get("bypass_cache", False)),
+            singer=singer,
+            explicit_singer=bool(raw_singer),
         )
         return {"kind": "success" if accepted else "error", "message": note, "accepted": accepted,
                 "queue": self._queue.snapshot() if self._queue else {}}
@@ -893,7 +1110,9 @@ class NanamiCoverPlugin(PluginBase):
     def _ensure_player(self) -> "Player":
         """拿播放器；没有就地建一个（初始化出岔子也能自愈）。"""
         if getattr(self, "_player", None) is None:
-            self._player = _shared_player(self._write_snapshot_safe)
+            self._player = _shared_player(self._write_snapshot_safe, on_tick=self._on_player_tick)
+        else:
+            self._player.set_on_tick(self._on_player_tick)
         return self._player
 
     def _write_snapshot_safe(self) -> None:
@@ -919,6 +1138,8 @@ class NanamiCoverPlugin(PluginBase):
                 "started_at": float(current.get("added_at") or 0.0),
                 "state": snap.get("state", ""),
                 "position": float(snap.get("position") or 0.0),
+                "singer": current.get("singer", ""),
+                "lyric": self._lyrics.current_text() if snap.get("playing") else "",
                 "updatedAt": float(time.time()),
             } if current else None,
             "waiting": [{"title": one.get("title", ""), "duration": float(one.get("duration") or 0.0),
@@ -1206,25 +1427,94 @@ class NanamiCoverPlugin(PluginBase):
         _emit(character, speech, "", system=False)
 
     # ── 完成：把成品当"她的语音"推回聊天 ───────────────────────────────
+    def _on_player_tick(self, state: str, current: Any, position: float) -> None:
+        settings = self._store.get() if self._store else None
+        if settings is None:
+            return
+        track_id = str(getattr(current, "id", "") or "")
+        singer = str(getattr(current, "singer", "") or "").strip() or self._default_singer(settings)
+        self._lyrics.sync(
+            state,
+            track_id,
+            position,
+            enabled=bool(settings.lyrics_enabled),
+            character_name=singer,
+            hold_seconds=settings.lyrics_hold_seconds,
+            chat_cooldown=settings.lyrics_chat_cooldown,
+        )
+
+    def _prepare_lyrics_async(
+        self,
+        *,
+        track_id: str,
+        query: str,
+        title: str,
+        duration: float,
+        lyrics_file: Path,
+        vocal_path: str,
+    ) -> None:
+        def worker() -> None:
+            try:
+                local_audio = query if _looks_like_path(query) else ""
+                fetched = fetch_lyrics(
+                    query,
+                    title_hint=title,
+                    local_audio=local_audio,
+                    duration=duration,
+                )
+                if fetched is None or not fetched.lines:
+                    logger.info("nanami_cover: 未找到《%s》的同步歌词", title)
+                    return
+                if vocal_path:
+                    calibrate_offset(fetched, vocal_path)
+                save_lyrics(lyrics_file, fetched)
+                self._lyrics.attach_track(track_id, fetched)
+                logger.info(
+                    "nanami_cover: 歌词就绪《%s》（来源=%s, %d句, 偏移=%.2fs）",
+                    title, fetched.source, len(fetched.lines), fetched.offset,
+                )
+            except Exception:  # noqa: BLE001
+                logger.debug("nanami_cover: 后台拉取歌词失败《%s》", title, exc_info=True)
+
+        threading.Thread(target=worker, name="nanami-cover-lyrics", daemon=True).start()
+
     def _deliver(self, job: CoverJob) -> None:
         settings = self._store.get() if self._store else None
         if settings is None:
             return
+        singer = str(job.singer or "").strip() or self._default_singer(settings)
         if job.error and not job.final:
             logger.warning("nanami_cover: 《%s》失败：%s", job.query, job.error)
-            _emit(settings.character_name, f"《{job.query}》没做成……{job.error[:60]}", "", system=True)
+            _emit(singer, f"《{job.query}》没做成……{job.error[:60]}", "", system=True)
             return
         title = job.title or job.query
         speech = settings.done_speech.replace("{title}", title)
         audio = _localize(job.final) if settings.deliver_audio else ""
-        logger.info("nanami_cover: 交付《%s》 audio=%s 时长=%.1fs", title, bool(audio), _audio_seconds(audio))
+        logger.info("nanami_cover: 交付《%s》 singer=%s audio=%s 时长=%.1fs", title, singer, bool(audio), _audio_seconds(audio))
         if audio:
-            # 投给内置播放器（它自己排队、自己放、自己切）；投不进去也别拦着台词
+            lyrics_file = sidecar_lyrics_path(audio)
+            if not job.lyrics_path:
+                job.lyrics_path = str(lyrics_file)
             player = self._ensure_player()
-            player.enqueue(audio, title)
+            track = player.enqueue(audio, title, lyrics_path=str(lyrics_file), singer=singer)
             if not settings.player_autoplay:
                 player.pause()      # 只排进列表，等主人说"放吧"
-        _emit(settings.character_name, speech, "", system=False)
+            if settings.lyrics_enabled:
+                loaded = load_lyrics(job.lyrics_path) or load_lyrics(lyrics_file)
+                if loaded is not None:
+                    self._lyrics.attach_track(track.id, loaded)
+                else:
+                    vocal_path = _manifest_vocal_path(job.job_dir)
+                    self._prepare_lyrics_async(
+                        track_id=track.id,
+                        query=job.query,
+                        title=title,
+                        duration=track.duration,
+                        lyrics_file=lyrics_file,
+                        vocal_path=vocal_path,
+                    )
+        self._lyrics.notify_delivery_speech(grace_s=2.5)
+        _emit(singer, speech, "", system=False)
 
 
 def _installed_root(cfg: object) -> Path:
@@ -1359,8 +1649,11 @@ def _skip_requested(messages: list[dict[str, Any]]) -> bool:
     return False
 
 
-def _pick_song(messages: list[dict[str, Any]]) -> tuple[str, str]:
-    """只认**这一轮最新那条**用户消息 → (歌名, 那条消息的指纹)。
+def _pick_song(
+    messages: list[dict[str, Any]],
+    roster: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+) -> tuple[str, str, str]:
+    """只认**这一轮最新那条**用户消息 → (歌名, 指定歌手, 那条消息的指纹)。
 
     为什么不往回看：以前为了躲"别的插件在我后面追加 user 消息"往回看三条，
     结果这一轮说「darling dance」（没匹配上）时，它退上去把上一轮的「唱一首 雨爱」
@@ -1374,9 +1667,10 @@ def _pick_song(messages: list[dict[str, Any]]) -> tuple[str, str]:
         raw = str(message.get("content") or "")
         body = _strip_injected(raw)
         if not body:
-            return "", ""
-        return sing_query_of(body) or "", _fingerprint(body)
-    return "", ""
+            return "", "", ""
+        query, singer = parse_sing_request(body, roster)
+        return query or "", singer, _fingerprint(body)
+    return "", "", ""
 
 
 def _strip_injected(text: str) -> str:
@@ -1593,12 +1887,32 @@ def _num_clamp(raw: object, default: float) -> float:
     return max(0.0, min(1.0, value))
 
 
-def _shared_player(on_change) -> "Player":
+def _manifest_vocal_path(job_dir: str) -> str:
+    if not job_dir:
+        return ""
+    manifest = Path(job_dir) / "manifest.json"
+    if not manifest.is_file():
+        return ""
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            for key in ("dereverb", "vocals"):
+                cand = str(data.get(key) or "").strip()
+                if cand and Path(cand).is_file():
+                    return cand
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def _shared_player(on_change, *, on_tick=None) -> "Player":
     """整个进程只有一台播放器（插件重载也不会变成两台抢声卡）。"""
     global _PLAYER
     if _PLAYER is None:
         logger.info("nanami_cover: 建立内置播放器（pygame 专用声道）")
-        _PLAYER = Player(PygameBackend(), on_change=on_change)
+        _PLAYER = Player(PygameBackend(), on_change=on_change, on_tick=on_tick)
+    elif on_tick is not None:
+        _PLAYER.set_on_tick(on_tick)
     return _PLAYER
 
 

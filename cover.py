@@ -181,6 +181,10 @@ class CoverSettings:
     deliver_audio: bool = True
     # 完成时她说的话；{title} 会被换成歌名
     done_speech: str = "唱好了……《{title}》。你听着。"
+    # 实时歌词：播放时显示在主对话框，聊天期间自动让位到立绘气泡
+    lyrics_enabled: bool = True
+    lyrics_hold_seconds: float = 6.5
+    lyrics_chat_cooldown: float = 8.0
 
     # 设置页用的是正开关（开=调这个模型）；yaml 里写 uvr/rvc/deecho 或 skip_* 都认。
     @property
@@ -249,6 +253,9 @@ class CoverSettings:
             timeout=max(60.0, float(raw.get("timeout", base.timeout))),
             deliver_audio=bool(raw.get("deliver_audio", base.deliver_audio)),
             done_speech=str(raw.get("done_speech") or base.done_speech),
+            lyrics_enabled=bool(raw.get("lyrics_enabled", base.lyrics_enabled)),
+            lyrics_hold_seconds=svc.bounded_number(raw.get("lyrics_hold_seconds"), base.lyrics_hold_seconds, 2.0, 20.0),
+            lyrics_chat_cooldown=svc.bounded_number(raw.get("lyrics_chat_cooldown"), base.lyrics_chat_cooldown, 1.0, 30.0),
         )
 
 
@@ -352,6 +359,9 @@ _SETTING_KEYS: tuple[str, ...] = (
     "harmony_mode",
     "dereverb_model",
     "play_channel",
+    "lyrics_enabled",
+    "lyrics_hold_seconds",
+    "lyrics_chat_cooldown",
     *_SVC_KEYS,
 )
 
@@ -429,6 +439,8 @@ class CoverJob:
     log: list[str] = field(default_factory=list)
     final: str = ""
     job_dir: str = ""
+    lyrics_path: str = ""
+    singer: str = ""
     error: str = ""
     # 显示用的歌名（B站的原标题 / 缓存里记的标题），比 job_dir 里的 BV 号好读
     title_hint: str = ""
@@ -968,6 +980,153 @@ def _looks_like_path(text: str) -> bool:
     }
 
 
+def character_aliases(name: str, *, extra_aliases: tuple[str, ...] | list[str] = ()) -> list[str]:
+    """为角色名生成用于点歌识别的别名表（含分段简称和 2 字前缀）。"""
+    raw = str(name or "").strip()
+    out: list[str] = []
+    if raw:
+        out.append(raw)
+        parts = [p.strip() for p in re.split(r"[·・\s_\-]+", raw) if len(p.strip()) >= 2]
+        out.extend(parts)
+        if not any(sep in raw for sep in ("·", "・", " ")) and 3 <= len(raw) <= 4:
+            if all("\u4e00" <= ch <= "\u9fff" for ch in raw):
+                out.append(raw[:2])
+    for alias in extra_aliases:
+        item = str(alias or "").strip()
+        if len(item) >= 2:
+            out.append(item)
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in out:
+        key = item.casefold()
+        if item and key not in seen:
+            seen.add(key)
+            deduped.append(item)
+    return deduped
+
+
+def match_character_name(hint: str, roster: list[dict[str, Any]] | tuple[dict[str, Any], ...]) -> str:
+    """按别名表把口语里的称呼匹配回规范角色名（优先当前会话在场角色）。"""
+    raw = str(hint or "").strip()
+    if not raw or not roster:
+        return ""
+    key = raw.casefold()
+    best: tuple[int, int, str] | None = None
+    for entry in roster:
+        canonical = str(entry.get("name") or "").strip()
+        if not canonical:
+            continue
+        in_session = 1 if entry.get("in_session") else 0
+        aliases = entry.get("aliases") or ()
+        for alias in aliases:
+            a_str = str(alias or "").strip()
+            if not a_str:
+                continue
+            a_low = a_str.casefold()
+            if key == a_low:
+                score = (in_session, 1000 + len(a_str), canonical)
+                if best is None or score > best:
+                    best = score
+    return best[2] if best is not None else ""
+
+
+def _sorted_roster_aliases(roster: list[dict[str, Any]] | tuple[dict[str, Any], ...]) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str, int]] = []
+    for entry in roster:
+        canonical = str(entry.get("name") or "").strip()
+        if not canonical:
+            continue
+        in_session = 1 if entry.get("in_session") else 0
+        for alias in entry.get("aliases") or ():
+            a_str = str(alias or "").strip()
+            if len(a_str) >= 2:
+                pairs.append((a_str, canonical, in_session))
+    pairs.sort(key=lambda item: (item[2], len(item[0])), reverse=True)
+    return [(a, c) for a, c, _ in pairs]
+
+
+def parse_sing_request(
+    text: str,
+    roster: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+) -> tuple[str | None, str]:
+    """从用户话里同时拆出「歌名/路径」和「指定由谁来唱」。
+
+    支持：
+      - 「让爱尔奎特唱恋爱循环」 / 「请七海唱一首《千本樱》」
+      - 「爱尔奎特，来首群青」 / 「点一首千本樱让爱尔奎特唱」
+      - 「让爱尔奎特唱这首 D:/music/a.wav」
+    """
+    body = str(text or "").strip()
+    if not body:
+        return None, ""
+
+    matched_singer = ""
+    aliases = _sorted_roster_aliases(roster) if roster else []
+
+    local = _LOCAL_RE.search(body)
+    if local:
+        if aliases:
+            prefix_text = body[:local.start()]
+            suffix_text = body[local.end():]
+            for alias, canonical in aliases:
+                if re.search(rf"(?:让|请|叫|由)?\s*{re.escape(alias)}\s*(?:来|去|帮我|给我)?", prefix_text + " " + suffix_text, re.I):
+                    matched_singer = canonical
+                    break
+        return local.group(1).strip(), matched_singer
+
+    cleaned_body = body
+    if aliases:
+        alias_alt = "|".join(re.escape(a) for a, _ in aliases)
+        # 1) 后置点名：「点一首千本樱让爱尔奎特唱」「唱一首恋爱循环，请七海唱」
+        tail_body = re.search(
+            rf"[，,\s]*(?:让|请|叫|由)\s*(?P<who>{alias_alt})\s*(?:来|去)?\s*唱(?:一下|一首|吧|呗|好不好|可以吗|吗)?$",
+            cleaned_body,
+            re.I,
+        )
+        if tail_body and _ORDER_RE.search(cleaned_body[:tail_body.start()]):
+            matched_singer = match_character_name(tail_body.group("who"), roster)
+            cleaned_body = cleaned_body[:tail_body.start()].strip()
+        else:
+            # 2) 前置点名：「让爱尔奎特唱…」「请七海帮我来首…」「爱尔奎特，唱…」
+            lead = re.search(
+                rf"(?:(?:让|请|叫|由)\s*)?(?P<who>{alias_alt})\s*(?:[,，:：]|\s)*(?:来|去|帮我|给我|替我)?\s*(?=(?:再唱一遍|再唱一次|唱一遍|唱一次|唱一首|唱首|唱一个|唱个|唱一下|唱唱看|来一首|来首|来一段|点一首|点首|点个|点歌|想听|唱))",
+                cleaned_body,
+                re.I,
+            )
+            if lead:
+                matched_singer = match_character_name(lead.group("who"), roster)
+                cleaned_body = (cleaned_body[:lead.start()] + cleaned_body[lead.end():]).strip()
+
+    match = _SING_RE.search(cleaned_body)
+    if not match:
+        return None, ""
+    verb = str(match.group("verb") or "")
+    bare = verb in ("唱", "想听")
+    if bare and _NOT_SING_RE.search(cleaned_body):
+        return None, ""
+    if _NOT_SING_RE.search(cleaned_body) and not _ORDER_RE.search(cleaned_body):
+        return None, ""
+    title = match.group(2).strip(" 　《》「」\"“”")
+    if verb == "想听" and title[:1] in ("你", "他", "她", "它", "说"):
+        return None, ""       # 「我想听你说…」不是点歌
+
+    if aliases and not matched_singer:
+        alias_alt = "|".join(re.escape(a) for a, _ in aliases)
+        tail = re.search(
+            rf"[，,\s]*(?:让|请|叫|由)\s*(?P<who>{alias_alt})\s*(?:来|去)?\s*(?:唱(?:一下|一首|吧|吗)?)?$",
+            title,
+            re.I,
+        )
+        if tail:
+            matched_singer = match_character_name(tail.group("who"), roster)
+            title = title[:tail.start()].strip(" 　《》「」\"“”,，")
+
+    # 「恋爱循环 原调」→ 歌名只留歌名，"原调"是要求不是歌名的一部分
+    title = re.sub(r"(原调|原\s*key|不要移调|别移调|别降调|不用降|保留原调)", "", title, flags=re.I)
+    title = re.sub(r"(吧|呗|好不好|可以吗|啊|呀)$", "", title).strip()
+    return (title.strip() or None), matched_singer
+
+
 def sing_query_of(text: str) -> str | None:
     """从用户这句话里取"要唱的歌"；不是点歌就 None。
 
@@ -975,25 +1134,4 @@ def sing_query_of(text: str) -> str | None:
     「给我来首 群青」→ 群青
     「你会唱歌吗」→ None
     """
-    body = str(text or "").strip()
-    if not body:
-        return None
-    local = _LOCAL_RE.search(body)
-    if local:
-        return local.group(1).strip()
-    match = _SING_RE.search(body)
-    if not match:
-        return None
-    verb = str(match.group("verb") or "")
-    bare = verb in ("唱", "想听")
-    if bare and _NOT_SING_RE.search(body):
-        return None
-    if _NOT_SING_RE.search(body) and not _ORDER_RE.search(body):
-        return None
-    title = match.group(2).strip(" 　《》「」\"“”")
-    if verb == "想听" and title[:1] in ("你", "他", "她", "它", "说"):
-        return None       # 「我想听你说…」不是点歌
-    # 「恋爱循环 原调」→ 歌名只留歌名，"原调"是要求不是歌名的一部分
-    title = re.sub(r"(原调|原\s*key|不要移调|别移调|别降调|不用降|保留原调)", "", title, flags=re.I)
-    title = re.sub(r"(吧|呗|好不好|可以吗|啊|呀)$", "", title).strip()
-    return title.strip() or None
+    return parse_sing_request(text, ())[0]

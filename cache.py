@@ -88,7 +88,7 @@ class CoverCache:
 
     # ── 存 ──────────────────────────────────────────────────────────────
     def store(self, keys: Iterable[str], profile: str, output: str, *, title: str = "",
-              source: str = "") -> None:
+              source: str = "", lyrics_path: str = "", singer: str = "") -> None:
         path = Path(str(output or ""))
         if not path.is_file():
             return
@@ -97,6 +97,8 @@ class CoverCache:
             "profile": profile,
             "title": str(title or path.stem),
             "source": str(source or ""),
+            "lyrics_path": str(lyrics_path or ""),
+            "singer": str(singer or ""),
             "created_at": time.time(),
             "hits": 0,
         }

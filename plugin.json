@@ -1,6 +1,6 @@
 {
   "display_name": "七海千秋 · 唱歌",
-  "desc": "在对话里点歌：她说一句「好，我去找谱子」，后台跑三轨分离（主唱/伴唱/伴奏，伴唱丢弃）+ 去混响 + 电平归一 + 换声 + 混音，成品进插件内置播放器（一次一首、可切歌）。重活交给常驻进程，和声处理、去混响模型、分离模型都能在设置页单独开关。",
+  "desc": "在对话里点歌翻唱，支持 Seed-VC 零样本 SVC 与 RVC 双引擎、三轨分离与自动混音、内置播放器、对话框实时双语歌词与多人对话指定角色演唱。",
   "author": "Roche114514",
   "repo": "https://github.com/Roche114514/nanami_cover",
   "social_link": "",
@@ -8,9 +8,11 @@
   "logo": "logo.png",
   "tags": [
     "music",
+    "svc",
     "rvc",
+    "lyrics",
     "chat-tool"
   ],
   "lowest_shinsekai_version": "2.6.0",
-  "version": "0.9.0"
+  "version": "0.9.1"
 }

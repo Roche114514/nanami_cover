@@ -142,6 +142,7 @@ class PygameBackend:
         self._volume = 0.9
         self._started = 0.0
         self._paused_at = 0.0
+        self._paused = False
 
     def load(self, path: str) -> float:
         self.stop()
@@ -153,21 +154,25 @@ class PygameBackend:
     def play(self) -> None:
         if self._sound is None:
             return
+        self._paused = False
         self._channel.play(self._sound)
         self._started = time.time()
 
     def pause(self) -> None:
         if self._channel.get_busy():
             self._paused_at = self.position()
+            self._paused = True
             self._channel.pause()
 
     def resume(self) -> None:
         if self._sound is None:
             return
+        self._paused = False
         self._channel.unpause()
         self._started = time.time() - self._paused_at
 
     def stop(self) -> None:
+        self._paused = False
         self._channel.stop()
         self._started = 0.0
         self._paused_at = 0.0
@@ -176,6 +181,8 @@ class PygameBackend:
         return bool(self._channel.get_busy())
 
     def position(self) -> float:
+        if self._paused:
+            return max(0.0, self._paused_at)
         if self._started <= 0:
             return 0.0
         return max(0.0, time.time() - self._started)
@@ -194,6 +201,8 @@ class Track:
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
     added_at: float = field(default_factory=time.time)
     state: str = STATE_IDLE
+    lyrics_path: str = ""
+    singer: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -204,9 +213,10 @@ class Player:
 
     RECENT_LIMIT = 20
 
-    def __init__(self, backend: Backend, *, on_change=None) -> None:
+    def __init__(self, backend: Backend, *, on_change=None, on_tick=None) -> None:
         self._backend = backend
         self._on_change = on_change
+        self._on_tick = on_tick
         self._lock = threading.RLock()
         self._tracks: list[Track] = []
         self._current: Track | None = None
@@ -220,11 +230,15 @@ class Player:
         except Exception:  # noqa: BLE001
             logger.debug("nanami_cover: 初始音量设置失败", exc_info=True)
 
+    def set_on_tick(self, callback) -> None:
+        self._on_tick = callback
+
     # ── 列表 / 播放 ───────────────────────────────────────────────────
-    def enqueue(self, path: str, title: str = "") -> Track:
+    def enqueue(self, path: str, title: str = "", *, lyrics_path: str = "", singer: str = "") -> Track:
         """加一首；如果当前空闲，立刻开始放。"""
         track = Track(path=str(path), title=str(title or Path(path).name),
-                      duration=audio_seconds(path))
+                      duration=audio_seconds(path), lyrics_path=str(lyrics_path or ""),
+                      singer=str(singer or ""))
         with self._lock:
             self._tracks.append(track)
             # 上一轮放完了（DONE）或还没开过张：新来的这首就是当前曲，
@@ -236,11 +250,12 @@ class Player:
         self._kick()
         return track
 
-    def play_now(self, path: str, title: str = "") -> Track:
+    def play_now(self, path: str, title: str = "", *, lyrics_path: str = "", singer: str = "") -> Track:
         """清空列表、立刻放这一首（点歌用）。"""
         with self._lock:
             self._tracks = [Track(path=str(path), title=str(title or Path(path).name),
-                                  duration=audio_seconds(path))]
+                                  duration=audio_seconds(path), lyrics_path=str(lyrics_path or ""),
+                                  singer=str(singer or ""))]
             self._current = None
             self._state = STATE_IDLE
         self._kick()
@@ -394,22 +409,31 @@ class Player:
             tracks = list(self._tracks)
 
         if state == STATE_IDLE:
-            if not tracks:
-                return
-            target = current or tracks[0]
-            self._start(target)
-            return
+            if tracks:
+                target = current or tracks[0]
+                self._start(target)
+        elif state == STATE_PLAYING and current is not None:
+            finished = False
+            if current.duration > 0 and self._backend.position() >= current.duration:
+                finished = True
+            elif not self._backend.is_busy():
+                finished = True
+            if finished:
+                self._advance(current)
 
-        if state != STATE_PLAYING or current is None:
-            return
+        with self._lock:
+            tick_state = self._state
+            tick_current = self._current
+        self._emit_tick(tick_state, tick_current, float(self._backend.position()))
 
-        finished = False
-        if current.duration > 0 and self._backend.position() >= current.duration:
-            finished = True
-        elif not self._backend.is_busy():
-            finished = True
-        if finished:
-            self._advance(current)
+    def _emit_tick(self, state: str, current: "Track | None", position: float) -> None:
+        callback = self._on_tick
+        if callback is None:
+            return
+        try:
+            callback(state, current, position)
+        except Exception:  # noqa: BLE001
+            logger.debug("nanami_cover: 播放 tick 回调失败", exc_info=True)
 
     def _start(self, track: "Track") -> None:
         with self._lock:

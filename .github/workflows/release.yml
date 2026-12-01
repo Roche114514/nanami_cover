@@ -1,0 +1,45 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version from plugin.json
+        id: meta
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, pathlib
+          meta = json.loads(pathlib.Path("plugin.json").read_text(encoding="utf-8"))
+          print("version=" + str(meta.get("version") or "0.0.0"))
+          PY
+
+      - name: Package marketplace archive
+        run: |
+          mkdir -p out/nanami_cover
+          rsync -a --exclude='.git' --exclude='__pycache__' --exclude='.github' --exclude='out' --exclude='web/queue.json*' --exclude='web/downloads.json*' --exclude='web/runtime.json' ./ out/nanami_cover/
+          cd out && zip -qr "nanami_cover-${{ steps.meta.outputs.version }}.zip" nanami_cover
+          sha256sum "nanami_cover-${{ steps.meta.outputs.version }}.zip" | awk '{print $1}' > sha256.txt
+          wc -c < "nanami_cover-${{ steps.meta.outputs.version }}.zip" | tr -d ' ' > size.txt
+          echo "SHA256=$(cat sha256.txt)" >> "$GITHUB_ENV"
+          echo "SIZE=$(cat size.txt)" >> "$GITHUB_ENV"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: out/nanami_cover-*.zip
+          body: |
+            `nanami_cover-${{ steps.meta.outputs.version }}.zip`
+
+            - sha256: `${{ env.SHA256 }}`
+            - size: `${{ env.SIZE }}` bytes

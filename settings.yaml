@@ -98,3 +98,7 @@ deliver_audio: true
 play_channel: effect
 # 完成时她说的话，{title} 换成歌名
 done_speech: "唱好了……《{title}》。你听着。"
+# 实时显示歌词：播放时在对话框极简两行瞬切，单句超时自动消失；聊天时临时转到立绘旁气泡
+lyrics_enabled: true
+lyrics_hold_seconds: 6.5
+lyrics_chat_cooldown: 8.0
