@@ -23,6 +23,7 @@ import re
 import struct
 import threading
 import time
+import unicodedata
 import wave
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -153,9 +154,10 @@ def load_lyrics(path: str | Path) -> LyricTrack | None:
         return None
 
 
-def _parse_lrc_entries(raw_text: str) -> tuple[list[tuple[float, str]], float]:
+def _parse_lrc_entries(raw_text: str) -> tuple[list[tuple[int, str]], float]:
+    """返回整数毫秒时间戳和以秒为单位的 LRC 偏移。"""
     offset_s = 0.0
-    entries: list[tuple[float, str]] = []
+    entries: list[tuple[int, str]] = []
     for raw_line in str(raw_text or "").splitlines():
         line = raw_line.strip()
         if not line:
@@ -175,22 +177,22 @@ def _parse_lrc_entries(raw_text: str) -> tuple[list[tuple[float, str]], float]:
         for match in matches:
             minutes = int(match.group(1))
             seconds = int(match.group(2))
-            frac_raw = match.group(3) or "0"
-            if len(frac_raw) == 1:
-                frac = int(frac_raw) / 10.0
-            elif len(frac_raw) == 2:
-                frac = int(frac_raw) / 100.0
-            else:
-                frac = int(frac_raw[:3]) / 1000.0
-            ts = round(minutes * 60.0 + seconds + frac, 3)
-            entries.append((ts, lyric_body))
+            millis = int((match.group(3) or "").ljust(3, "0"))
+            entries.append(((minutes * 60 + seconds) * 1000 + millis, lyric_body))
     entries.sort(key=lambda item: item[0])
-    deduped: list[tuple[float, str]] = []
-    for ts, body in entries:
-        if deduped and abs(deduped[-1][0] - ts) < 0.02 and deduped[-1][1] == body:
-            continue
-        deduped.append((ts, body))
-    return deduped, offset_s
+    return entries, offset_s
+
+
+def _lrc_script(text: str) -> str:
+    letters = [unicodedata.name(char, "") for char in text if char.isalpha()]
+    kana_names = ("HIRAGANA LETTER ", "KATAKANA LETTER ", "HALFWIDTH KATAKANA LETTER ")
+    if any(name.startswith(kana_names) for name in letters):
+        return "foreign"
+    if sum(name.startswith("LATIN ") for name in letters) * 2 > len(letters):
+        return "foreign"
+    if sum(name.startswith("CJK ") for name in letters) * 2 > len(letters):
+        return "han"
+    return ""
 
 
 def parse_lrc(lrc_text: str, tlyric_text: str = "") -> tuple[list[LyricLine], float]:
@@ -199,21 +201,33 @@ def parse_lrc(lrc_text: str, tlyric_text: str = "") -> tuple[list[LyricLine], fl
         return [], offset_s
     trans_entries, _ = _parse_lrc_entries(tlyric_text) if tlyric_text else ([], 0.0)
     trans_times = [item[0] for item in trans_entries]
-    lines: list[LyricLine] = []
+    groups: list[tuple[int, list[str]]] = []
+    previous_ts = 0
     for ts, body in base_entries:
-        translation = ""
+        if not groups or ts - previous_ts >= 20:
+            groups.append((ts, []))
+        bodies = groups[-1][1]
+        if body not in bodies:
+            bodies.append(body)
+        previous_ts = ts
+
+    lines: list[LyricLine] = []
+    for ts, bodies in groups:
+        body = bodies[0]
+        translation = bodies[1] if len(bodies) > 1 else ""
+        if translation and _lrc_script(body) == "han" and _lrc_script(translation) == "foreign":
+            body, translation = translation, body
         if trans_entries:
             idx = bisect.bisect_left(trans_times, ts)
-            best_diff = 0.36
+            best_diff = 360
             for cand in (idx - 1, idx):
                 if 0 <= cand < len(trans_entries):
-                    diff = abs(trans_entries[cand][0] - ts)
-                    if diff < best_diff:
+                    trans_ts, trans_body = trans_entries[cand]
+                    diff = abs(trans_ts - ts)
+                    if diff < best_diff and trans_body != body:
                         best_diff = diff
-                        translation = trans_entries[cand][1]
-        if translation == body:
-            translation = ""
-        lines.append(LyricLine(start=ts, end=0.0, text=body, translation=translation))
+                        translation = trans_body
+        lines.append(LyricLine(start=ts / 1000, text=body, translation=translation))
     return lines, offset_s
 
 

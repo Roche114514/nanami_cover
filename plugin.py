@@ -62,7 +62,7 @@ PLUGIN_DESCRIPTION = (
 
 class NanamiCoverPlugin(PluginBase):
     plugin_id = PLUGIN_ID
-    plugin_version = "0.9.2"
+    plugin_version = "0.9.3"
     plugin_name = "七海千秋 · 唱歌"
 
     def __init__(self) -> None:
@@ -516,8 +516,10 @@ class NanamiCoverPlugin(PluginBase):
                     bvid = _bvid_in(job.job_dir or job.final)
                     if bvid:
                         extra.append(f"bvid:{bvid.upper()}")
-                    self._cache.store([*keys, *extra], profile, job.final, title=title, source=source,
-                                      lyrics_path=job.lyrics_path, singer=effective_singer)
+                    self._cache.store(
+                        [*keys, *extra], profile, job.final, title=job.title_hint or title,
+                        source=source, lyrics_path=job.lyrics_path, singer=effective_singer,
+                    )
                 return True, f"成品：{job.final}"
             error = getattr(job, "error", "") or "没出成品"
             return False, str(error)[:180]
@@ -1493,14 +1495,26 @@ class NanamiCoverPlugin(PluginBase):
         logger.info("nanami_cover: 交付《%s》 singer=%s audio=%s 时长=%.1fs", title, singer, bool(audio), _audio_seconds(audio))
         if audio:
             lyrics_file = sidecar_lyrics_path(audio)
-            if not job.lyrics_path:
-                job.lyrics_path = str(lyrics_file)
+            work_dir = _work_dir().resolve()
+            if job.job_dir and lyrics_file.parent.resolve() == work_dir:
+                job_dir = Path(job.job_dir).resolve()
+                if job_dir != work_dir and job_dir.is_dir():
+                    lyrics_file = sidecar_lyrics_path(job_dir / Path(job.final).name)
+            cached_lyrics = job.lyrics_path
+            job.lyrics_path = "" if _is_shared_legacy_lyrics_path(lyrics_file) else str(lyrics_file)
             player = self._ensure_player()
-            track = player.enqueue(audio, title, lyrics_path=str(lyrics_file), singer=singer)
+            track = player.enqueue(audio, title, lyrics_path=job.lyrics_path, singer=singer)
             if not settings.player_autoplay:
                 player.pause()      # 只排进列表，等主人说"放吧"
-            if settings.lyrics_enabled:
-                loaded = load_lyrics(job.lyrics_path) or load_lyrics(lyrics_file)
+            if settings.lyrics_enabled and job.lyrics_path:
+                loaded = load_lyrics(lyrics_file)
+                if loaded is None and cached_lyrics and not _is_shared_legacy_lyrics_path(cached_lyrics):
+                    original_sidecar = sidecar_lyrics_path(job.final)
+                    if (
+                        original_sidecar != lyrics_file
+                        and Path(cached_lyrics).resolve() == original_sidecar.resolve()
+                    ):
+                        loaded = load_lyrics(original_sidecar)
                 if loaded is not None:
                     self._lyrics.attach_track(track.id, loaded)
                 else:
@@ -1598,8 +1612,12 @@ def _work_dir() -> Path:
     return _app_root() / "data" / "music_cover"
 
 
+def _is_shared_legacy_lyrics_path(path: str | Path) -> bool:
+    return Path(path).resolve() == (_work_dir() / "final_mix.lyrics.json").resolve()
+
+
 def _localize(path: str) -> str:
-    """把成品复制进**宿主自己的数据目录**再交给它。
+    """保留宿主数据目录内的成品，只复制来自其他目录的成品。
 
     为什么：成品落在跑流水线的那个安装下面（`<旧安装>/data/music_cover/…`），
     对当前宿主来说是"项目外的绝对路径"——前端要额外审批（`approve_external_media_path`）才肯播。
@@ -1610,10 +1628,13 @@ def _localize(path: str) -> str:
         return ""
     target_dir = _work_dir()
     try:
+        resolved_source = source.resolve()
+        if resolved_source.is_relative_to(target_dir.resolve()):
+            return str(source)
         target_dir.mkdir(parents=True, exist_ok=True)
-        target = target_dir / source.name
-        if source.resolve() != target.resolve():
-            shutil.copy2(source, target)
+        parent_name = source.parent.name or resolved_source.parent.name or "external"
+        target = target_dir / f"{parent_name}_{source.name}"
+        shutil.copy2(source, target)
         return str(target)
     except OSError:
         logger.warning("nanami_cover: 复制成品失败，直接用原路径 %s", source)
@@ -1826,10 +1847,12 @@ def _profile(settings, source: str, skip_rvc: bool, pitch_mode: str = "") -> str
 
 def _title_in(text: str) -> str:
     """从 `B站：BVxxx（aid=… cid=…）《歌名》` 里取歌名。"""
-    import re as _re
-
-    match = _re.search(r"《([^》]{1,80})》", str(text or ""))
-    return match.group(1).strip() if match else ""
+    line = str(text or "")
+    match = re.search(r"（aid=[^）]+）《(.+)》\s*$", line)
+    if match:
+        return match.group(1).strip()
+    match = re.search(r"《(.+)》", line)
+    return match.group(1).strip()[:120] if match else ""
 
 
 def _bvid_in(text: str) -> str:

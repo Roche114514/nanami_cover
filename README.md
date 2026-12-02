@@ -1,6 +1,6 @@
 # 七海千秋 · 唱歌（nanami_cover）
 
-**v0.9.2 · 一键 SVC 翻唱与实时歌词**
+**v0.9.3 · 一键 SVC 翻唱与实时歌词**
 
 适用于 2.6.0 及以上版本的 [Shinsekai（新世界）](https://github.com/RachelForster/Shinsekai)。
 
