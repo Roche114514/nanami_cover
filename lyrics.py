@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import array
 import base64
 import bisect
 import html as _html
@@ -64,6 +65,9 @@ _NOISE_WORD_RE = re.compile(
 )
 
 
+CALIBRATION_VERSION = "envelope_v2"
+
+
 @dataclass
 class LyricLine:
     start: float
@@ -80,6 +84,8 @@ class LyricTrack:
     title: str = ""
     artist: str = ""
     duration: float = 0.0
+    raw_offset: float = 0.0
+    calibration: str = ""
 
 
 @dataclass
@@ -101,16 +107,26 @@ def save_lyrics(path: str | Path, track: LyricTrack) -> None:
         "version": 1,
         "source": track.source,
         "offset": float(track.offset or 0.0),
+        "raw_offset": float(track.raw_offset or 0.0),
+        "calibration": str(track.calibration or ""),
         "title": track.title,
         "artist": track.artist,
         "duration": float(track.duration or 0.0),
         "lines": [asdict(line) for line in track.lines],
     }
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_suffix(target.suffix + ".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, target)
+        tmp.write_text(text, encoding="utf-8")
+        try:
+            os.replace(tmp, target)
+        except PermissionError:
+            target.write_text(text, encoding="utf-8")
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
     except OSError:
         logger.debug("nanami_cover: 写入歌词缓存失败 %s", target, exc_info=True)
 
@@ -148,6 +164,8 @@ def load_lyrics(path: str | Path) -> LyricTrack | None:
             title=str(raw.get("title") or ""),
             artist=str(raw.get("artist") or ""),
             duration=float(raw.get("duration") or 0.0),
+            raw_offset=float(raw.get("raw_offset") or 0.0),
+            calibration=str(raw.get("calibration") or ""),
         )
     except Exception:  # noqa: BLE001
         logger.debug("nanami_cover: 读取歌词缓存失败 %s", target, exc_info=True)
@@ -427,6 +445,7 @@ def _fetch_netease(query: str, duration: float, timeout: float) -> LyricTrack | 
                     lines=lines,
                     source="netease",
                     offset=offset_s,
+                    raw_offset=offset_s,
                     title=item["title"],
                     artist=item["artist"],
                     duration=item["duration"],
@@ -504,6 +523,7 @@ def _fetch_kugou(query: str, duration: float, timeout: float) -> LyricTrack | No
                     lines=lines,
                     source="kugou",
                     offset=offset_s,
+                    raw_offset=offset_s,
                     title=item["title"],
                     artist=item["artist"],
                     duration=item["duration"],
@@ -552,6 +572,7 @@ def _fetch_lrclib(query: str, duration: float, timeout: float) -> LyricTrack | N
                 lines=lines,
                 source="lrclib",
                 offset=offset_s,
+                raw_offset=offset_s,
                 title=item["title"],
                 artist=item["artist"],
                 duration=item["duration"],
@@ -577,7 +598,7 @@ def _load_local_sidecar(audio_path: str | Path) -> LyricTrack | None:
         else:
             lines, offset_s = parse_srt(text), 0.0
         if lines:
-            return LyricTrack(lines=lines, source=kind, offset=offset_s, title=target.stem)
+            return LyricTrack(lines=lines, source=kind, offset=offset_s, raw_offset=offset_s, title=target.stem)
     return None
 
 
@@ -650,16 +671,122 @@ def estimate_vocal_onset(vocal_wav: str | Path, *, max_scan_seconds: float = 90.
     return 0.0
 
 
+def _extract_vocal_envelope(vocal_wav: str | Path, *, win_s: float = 0.1) -> tuple[list[float], float]:
+    path = Path(str(vocal_wav or ""))
+    if not path.is_file():
+        return [], 0.0
+    try:
+        with wave.open(str(path), "rb") as wf:
+            if wf.getsampwidth() != 2:
+                return [], 0.0
+            channels = wf.getnchannels() or 1
+            rate = wf.getframerate() or 44100
+            nframes = wf.getnframes()
+            duration_s = nframes / float(rate)
+            win_frames = max(1, int(rate * win_s))
+            stride = max(1, rate // 2205) * channels
+            rms_list: list[float] = []
+            while True:
+                raw = wf.readframes(win_frames)
+                if not raw:
+                    break
+                samples = array.array("h")
+                samples.frombytes(raw)
+                sub = samples[::stride]
+                if not sub:
+                    break
+                total = sum(s * s for s in sub)
+                rms_list.append(math.sqrt(total / len(sub)) / 32768.0)
+            return rms_list, duration_s
+    except (OSError, EOFError, wave.Error, ValueError):
+        return [], 0.0
+
+
 def calibrate_offset(track: LyricTrack, vocal_wav: str | Path, *, max_shift: float = 20.0) -> float:
     if not track.lines or track.source in ("local_lrc", "local_srt", "local_vtt"):
         return track.offset
-    onset = estimate_vocal_onset(vocal_wav)
-    if onset <= 0.2:
+    if len(track.lines) < 3:
+        track.calibration = CALIBRATION_VERSION
         return track.offset
-    first_start = track.lines[0].start + track.offset
-    delta = onset - first_start
-    if 0.4 <= abs(delta) <= max_shift:
-        track.offset = round(track.offset + delta, 2)
+    rms, audio_dur = _extract_vocal_envelope(vocal_wav, win_s=0.1)
+    n = len(rms)
+    if n < 20 or audio_dur <= 1.0:
+        track.calibration = CALIBRATION_VERSION
+        return track.offset
+    p90 = sorted(rms)[int(n * 0.90)]
+    if p90 < 0.005:
+        track.calibration = CALIBRATION_VERSION
+        return track.offset
+
+    low_t = max(0.004, p90 * 0.10)
+    high_t = max(0.012, p90 * 0.35)
+    act = [0.0 if r <= low_t else (1.0 if r >= high_t else (r - low_t) / (high_t - low_t)) for r in rms]
+    base_offset = float(track.offset or 0.0)
+    lines = track.lines
+
+    def eval_shift(shift_s: float) -> float:
+        total = 0.0
+        weight = 0.0
+        covered = 0
+        for i, line in enumerate(lines):
+            st = line.start + shift_s
+            if st < -1.0 or st > audio_dur - 0.5:
+                continue
+            covered += 1
+            nxt = (lines[i + 1].start + shift_s) if i + 1 < len(lines) else (st + 5.0)
+            a0 = max(0, int(round((st + 0.05) * 10)))
+            a1 = min(n, int(round(min(nxt - 0.05, st + 1.8) * 10)))
+            if a1 > a0:
+                total += sum(act[a0:a1]) / (a1 - a0)
+                weight += 1.0
+            gap_before = st if i == 0 else (st - (lines[i - 1].start + shift_s))
+            if i == 0 or gap_before >= 4.5:
+                b0 = max(0, int(round((st - 1.5) * 10)))
+                b1 = min(n, int(round((st - 0.15) * 10)))
+                if b1 > b0:
+                    pre = sum(act[b0:b1]) / (b1 - b0)
+                    total += 1.4 * (1.0 - pre)
+                    weight += 1.4
+            gap_after = nxt - st
+            if gap_after >= 7.0 and st + 4.0 < audio_dur:
+                g0 = max(0, int(round((st + 4.0) * 10)))
+                g1 = min(n, int(round((nxt - 0.5) * 10)))
+                if g1 > g0:
+                    mid = sum(act[g0:g1]) / (g1 - g0)
+                    total += 1.0 * (1.0 - mid)
+                    weight += 1.0
+        if covered < min(3, len(lines)):
+            return -1.0
+        return total / max(1.0, weight)
+
+    base_score = eval_shift(base_offset)
+    best_shift = base_offset
+    best_score = base_score
+    low_steps = -int(min(15.0, float(max_shift)) / 0.2)
+    high_steps = int(float(max_shift) / 0.2)
+    for k in range(low_steps, high_steps + 1):
+        cand = round(base_offset + k * 0.2, 2)
+        sc = eval_shift(cand)
+        if sc > best_score:
+            best_score = sc
+            best_shift = cand
+    coarse = best_shift
+    for k in range(-6, 7):
+        cand = round(coarse + k * 0.05, 2)
+        sc = eval_shift(cand)
+        if sc > best_score:
+            best_score = sc
+            best_shift = cand
+
+    delta = best_shift - base_offset
+    gain = best_score - base_score
+    dur_diff = abs(audio_dur - float(track.duration or 0.0)) if (audio_dur > 0 and track.duration > 0) else 999.0
+    min_gain = 0.03 if abs(delta) <= 2.5 else (0.07 if dur_diff > 3.0 else 0.12)
+    if abs(delta) >= 0.4 and gain >= min_gain:
+        track.offset = round(best_shift, 2)
+    else:
+        track.offset = round(base_offset, 2)
+    track.calibration = CALIBRATION_VERSION
     return track.offset
 
 

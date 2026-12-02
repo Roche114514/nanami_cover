@@ -891,8 +891,9 @@ def probe_gpu(force=False):
 def _probe_gpu():
     """Fast NVIDIA GPU & VRAM probe without importing torch."""
     smi = shutil.which("nvidia-smi")
-    if not smi and os.name == "nt":
-        fallback = Path(r"C:\Windows\System32\nvidia-smi.exe")
+    system_root = os.environ.get("SystemRoot") if os.name == "nt" else None
+    if not smi and system_root:
+        fallback = Path(system_root) / "System32" / "nvidia-smi.exe"
         if fallback.is_file():
             smi = str(fallback)
     if not smi:

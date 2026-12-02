@@ -46,17 +46,21 @@ except Exception:  # noqa: BLE001  # 子进程/独立运行时没有 sdk
 # 点歌的动词短语。光有「唱一首」不够——实测用户会说「再唱一遍 雨爱司凤版」「唱雨爱」，
 # 这两种以前都不认，表现就是「说了点歌没反应」。
 _SING_RE = re.compile(
-    r"(?P<verb>再唱一遍|再唱一次|唱一遍|唱一次|唱一首|唱首|唱一个|唱个|唱一下|唱唱看"
-    r"|来一首|来首|来一段|点一首|点首|点个|点歌|想听|唱)"
-    r"\s*[《「\"“]?([^》」\"”，。！？!?\n]{1,40})"
-    r"(?:[》」\"”]|吧|呗|好不好|可以吗|吗|$)",
+    # 先锁定动词，避免完整点歌短语回退成单字「唱」。
+    r"(?=(?P<verb>再唱一遍|再唱一次|唱一遍|唱一次|唱一首|唱首|唱一个|唱个|唱一下|唱唱看"
+    r"|来一首|来首|来一段|点一首|点首|点个|点歌|想听|唱))(?P=verb)[^\S\r\n]*"
+    r'(?:(?P<quoted>《[^》\r\n]{1,80}》|「[^」\r\n]{1,80}」|"[^"\r\n]{1,80}"|“[^”\r\n]{1,80}”)'
+    r'|(?P<unquoted>(?![\s《「“])[^，,》」"”\r\n]{1,60})'
+    r'(?=[，,》」"”。！？!?\r\n]|吧|呗|好不好|可以吗|行不行|行吗|好吗|吗|呢|啊|呀|$))',
 )
-# 本地文件："唱这首 D:/music/x.mp3" / "把 D:/music/x.mp3 唱一下"
+# 本地文件："唱这首 <盘符>:/music/x.mp3" / "把 <盘符>:/music/x.mp3 唱一下"
 _LOCAL_RE = re.compile(r"([A-Za-z]:[\/][^\s，。！？!?\"”」]+?\.(?:wav|mp3|flac|m4a|aac|ogg|opus|wma))", re.I)
 
 # 明显不是在点歌（问能力、问好不好听、问原因）
 _NOT_SING_RE = re.compile(
-    r"会唱|能唱|爱唱|喜欢唱|好听|怎么样|为什么|可以吗|会不会|能不能|唱得|唱过|唱什么|唱哪"
+    r"会唱|能唱|爱唱|喜欢唱|好听|怎么样|为什么|可以吗|会不会|能不能"
+    r"|唱得|唱的|唱完|唱着|唱了|唱错|唱跑|唱崩|唱走|唱过|唱什么|唱哪"
+    r"|很棒|真棒|太棒|真好|不错"
 )
 # 带量词的说法本身就够明确，不需要再过一遍否定表；
 # 只有光秃秃一个「唱」字时才要求整句没有疑问口径。
@@ -111,6 +115,46 @@ def _clamp(raw: object, default: float) -> float:
 def _play_channel(raw: object, default: str) -> str:
     value = str(raw or default).strip().lower()
     return value if value in ("effect", "voice") else default
+
+
+def resolve_alias_overrides(raw: Any) -> list[tuple[str, str]]:
+    """返回按配置顺序排列的 (别名, 角色名) 对。"""
+    pairs: list[tuple[Any, Any]] = []
+    if isinstance(raw, str):
+        for entry in re.split(r"[;；\r\n]", raw):
+            parts = re.split(r"(=>|->|[=＝:：])", entry, maxsplit=1)
+            if len(parts) != 3:
+                continue
+            left, separator, right = parts
+            if separator in (":", "："):
+                pairs.extend((alias, left) for alias in re.split(r"[,，、/]", right))
+            else:
+                pairs.append((left, right))
+    elif isinstance(raw, dict):
+        for key, value in raw.items():
+            if isinstance(value, list):
+                pairs.extend((alias, key) for alias in value)
+            else:
+                pairs.append((key, value))
+
+    return [
+        (alias.strip(), name.strip()) for alias, name in pairs
+        if isinstance(alias, str) and isinstance(name, str) and alias.strip() and name.strip()
+    ]
+
+
+def parse_singer_aliases(raw: Any) -> dict[str, list[str]]:
+    """按正式角色名归组别名。"""
+    grouped: dict[str, list[str]] = {}
+    for alias, name in dict.fromkeys(resolve_alias_overrides(raw)):
+        grouped.setdefault(name, []).append(alias)
+    return grouped
+
+
+def _singer_aliases_text(raw: Any) -> str:
+    if isinstance(raw, str):
+        return raw.strip()
+    return "; ".join(f"{alias}={name}" for alias, name in resolve_alias_overrides(raw))
 
 
 @dataclass(frozen=True)
@@ -185,6 +229,7 @@ class CoverSettings:
     lyrics_enabled: bool = True
     lyrics_hold_seconds: float = 6.5
     lyrics_chat_cooldown: float = 8.0
+    singer_aliases: str = ""
 
     # 设置页用的是正开关（开=调这个模型）；yaml 里写 uvr/rvc/deecho 或 skip_* 都认。
     @property
@@ -208,6 +253,7 @@ class CoverSettings:
         return CoverSettings(
             enabled=bool(raw.get("enabled", base.enabled)),
             character_name=str(raw.get("character_name") or base.character_name).strip() or base.character_name,
+            singer_aliases=_singer_aliases_text(raw.get("singer_aliases")),
             app_root=str(raw.get("app_root") or "").strip(),
             runner_python=str(raw.get("runner_python") or "").strip(),
             source=source,
@@ -315,7 +361,9 @@ class SettingsStore:
             if negative in patch and any(line.startswith(f"{positive}:") for line in lines):
                 patch[positive] = not patch[negative]
         for key, value in patch.items():
-            lines = _set_scalar(lines, key, _yaml_scalar(value))
+            if key == "singer_aliases":
+                value = _singer_aliases_text(value)
+            lines = _set_scalar(lines, key, _yaml_scalar(value), replace_block=key == "singer_aliases")
         path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as stream:
             temporary = Path(stream.name)
@@ -332,6 +380,7 @@ class SettingsStore:
 _SETTING_KEYS: tuple[str, ...] = (
     "enabled",
     "character_name",
+    "singer_aliases",
     "app_root",
     "runner_python",
     "source",
@@ -379,21 +428,39 @@ def _yaml_scalar(value: Any) -> str:
     return json.dumps(str(value), ensure_ascii=False)
 
 
-def _set_scalar(lines: list[str], key: str, rendered: str) -> list[str]:
+def _set_scalar(lines: list[str], key: str, rendered: str, *, replace_block: bool = False) -> list[str]:
     """替换顶层 `key: value`，保留缩进与行尾注释；没有这个键就追加到最后。"""
     pattern = re.compile(r"^(\s*)" + re.escape(key) + r":(\s*)(.*)$")
+    block_indent = min(
+        (len(line) - len(line.lstrip()) for line in lines if line.strip() and not line.lstrip().startswith("#")),
+        default=0,
+    ) if replace_block else 0
     for index, line in enumerate(lines):
         found = pattern.match(line)
-        if not found:
+        if not found or (replace_block and len(found.group(1)) != block_indent):
             continue
         tail = found.group(3)
         comment = ""
-        hash_at = tail.find(" #")
-        if hash_at >= 0:
+        quoted = re.match(r"""(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')""", tail)
+        hash_at = tail.find(" #", quoted.end() if quoted else 0)
+        if tail.startswith("#"):
+            comment = f" {tail}"
+        elif hash_at >= 0:
             comment = tail[hash_at:]
-        lines[index] = f"{found.group(1)}{key}: {rendered}{comment}"
+        end = index + 1
+        indent = found.group(1)
+        if replace_block:
+            # 手写的别名映射或多行字符串在保存时换成单个标量。
+            for offset in range(end, len(lines)):
+                child = lines[offset].lstrip()
+                if not child or child.startswith("#"):
+                    continue
+                if len(lines[offset]) - len(child) <= len(indent):
+                    break
+                end = offset + 1
+        lines[index:end] = [f"{indent}{key}: {rendered}{comment}"]
         return lines
-    lines.append(f"{key}: {rendered}")
+    lines.append(f"{' ' * block_indent}{key}: {rendered}")
     return lines
 
 
@@ -971,7 +1038,7 @@ def wants_original_pitch(text: str) -> bool:
 
 
 def _looks_like_path(text: str) -> bool:
-    """「唱这首 D:/music/x.mp3」——带路径分隔符 + 音频后缀，就当本地文件。"""
+    """「唱这首 <盘符>:/music/x.mp3」——带路径分隔符 + 音频后缀，就当本地文件。"""
     body = str(text or "").strip()
     if not body or not any(sep in body for sep in ("/", "\\")):
         return False
@@ -981,13 +1048,19 @@ def _looks_like_path(text: str) -> bool:
 
 
 def character_aliases(name: str, *, extra_aliases: tuple[str, ...] | list[str] = ()) -> list[str]:
-    """为角色名生成用于点歌识别的别名表（含分段简称和 2 字前缀）。"""
+    """为角色名生成用于点歌识别的别名表（含分段简称、英文缩写和 2 字前缀）。"""
     raw = str(name or "").strip()
     out: list[str] = []
     if raw:
         out.append(raw)
         parts = [p.strip() for p in re.split(r"[·・\s_\-]+", raw) if len(p.strip()) >= 2]
         out.extend(parts)
+        for token in re.findall(r"[A-Za-z][A-Za-z0-9._-]*[A-Za-z0-9]", raw):
+            if len(token) >= 2:
+                out.append(token)
+            compact = re.sub(r"[._-]+", "", token)
+            if len(compact) >= 3:
+                out.append(compact)
         if not any(sep in raw for sep in ("·", "・", " ")) and 3 <= len(raw) <= 4:
             if all("\u4e00" <= ch <= "\u9fff" for ch in raw):
                 out.append(raw[:2])
@@ -995,6 +1068,9 @@ def character_aliases(name: str, *, extra_aliases: tuple[str, ...] | list[str] =
         item = str(alias or "").strip()
         if len(item) >= 2:
             out.append(item)
+            compact = re.sub(r"[._-]+", "", item)
+            if len(compact) >= 3 and compact.isascii():
+                out.append(compact)
     deduped: list[str] = []
     seen: set[str] = set()
     for item in out:
@@ -1039,10 +1115,22 @@ def _sorted_roster_aliases(roster: list[dict[str, Any]] | tuple[dict[str, Any], 
         in_session = 1 if entry.get("in_session") else 0
         for alias in entry.get("aliases") or ():
             a_str = str(alias or "").strip()
-            if len(a_str) >= 2:
+            if a_str:
                 pairs.append((a_str, canonical, in_session))
     pairs.sort(key=lambda item: (item[2], len(item[0])), reverse=True)
     return [(a, c) for a, c, _ in pairs]
+
+
+_SINGER_PRE_VERB = r"(?:让|请|叫|由|换|轮到|该|交给)"
+_SINGER_LEAD_FILLER = (
+    r"(?:[,，:：、\s]|你|您|也|再|先|快|顺便|一起|接着|继续|重新|换你|"
+    r"来|去|帮我|给我|替我|帮忙|麻烦|可以|能不能|能|可不可以|要不要|试着|试试){0,6}"
+)
+_SINGER_TAIL_FILLER = r"(?:也|再|先|来|去|帮我|给我|替我|一起|接着|继续){0,4}"
+_SING_VERB_LOOKAHEAD = (
+    r"(?:再唱一遍|再唱一次|唱一遍|唱一次|唱一首|唱首|唱一个|唱个|唱一下|唱唱看"
+    r"|来一首|来首|来一段|点一首|点首|点个|点歌|想听|唱)"
+)
 
 
 def parse_sing_request(
@@ -1054,7 +1142,8 @@ def parse_sing_request(
     支持：
       - 「让爱尔奎特唱恋爱循环」 / 「请七海唱一首《千本樱》」
       - 「爱尔奎特，来首群青」 / 「点一首千本樱让爱尔奎特唱」
-      - 「让爱尔奎特唱这首 D:/music/a.wav」
+      - 「爱尔奎特也唱一下ぴ」 / 「让爱尔奎特也唱一首ぴ」
+      - 「让爱尔奎特唱这首 <盘符>:/music/a.wav」
     """
     body = str(text or "").strip()
     if not body:
@@ -1062,14 +1151,16 @@ def parse_sing_request(
 
     matched_singer = ""
     aliases = _sorted_roster_aliases(roster) if roster else []
+    initial = _SING_RE.search(body)
+    quoted_start, quoted_end = initial.span("quoted") if initial else (-1, -1)
 
     local = _LOCAL_RE.search(body)
-    if local:
+    if local and not quoted_start <= local.start() < quoted_end:
         if aliases:
             prefix_text = body[:local.start()]
             suffix_text = body[local.end():]
             for alias, canonical in aliases:
-                if re.search(rf"(?:让|请|叫|由)?\s*{re.escape(alias)}\s*(?:来|去|帮我|给我)?", prefix_text + " " + suffix_text, re.I):
+                if re.search(rf"(?:{_SINGER_PRE_VERB})?\s*{re.escape(alias)}\s*{_SINGER_TAIL_FILLER}", prefix_text + " " + suffix_text, re.I):
                     matched_singer = canonical
                     break
         return local.group(1).strip(), matched_singer
@@ -1079,7 +1170,8 @@ def parse_sing_request(
         alias_alt = "|".join(re.escape(a) for a, _ in aliases)
         # 1) 后置点名：「点一首千本樱让爱尔奎特唱」「唱一首恋爱循环，请七海唱」
         tail_body = re.search(
-            rf"[，,\s]*(?:让|请|叫|由)\s*(?P<who>{alias_alt})\s*(?:来|去)?\s*唱(?:一下|一首|吧|呗|好不好|可以吗|吗)?$",
+            rf"[，,\s]*{_SINGER_PRE_VERB}\s*(?P<who>{alias_alt})\s*{_SINGER_TAIL_FILLER}"
+            r"\s*唱(?:一下|一遍|一次|一首)?\s*(?:吧|呗|好不好|可以吗|吗)?[。！？!?]*$",
             cleaned_body,
             re.I,
         )
@@ -1087,44 +1179,51 @@ def parse_sing_request(
             matched_singer = match_character_name(tail_body.group("who"), roster)
             cleaned_body = cleaned_body[:tail_body.start()].strip()
         else:
-            # 2) 前置点名：「让爱尔奎特唱…」「请七海帮我来首…」「爱尔奎特，唱…」
-            lead = re.search(
-                rf"(?:(?:让|请|叫|由)\s*)?(?P<who>{alias_alt})\s*(?:[,，:：]|\s)*(?:来|去|帮我|给我|替我)?\s*(?=(?:再唱一遍|再唱一次|唱一遍|唱一次|唱一首|唱首|唱一个|唱个|唱一下|唱唱看|来一首|来首|来一段|点一首|点首|点个|点歌|想听|唱))",
-                cleaned_body,
+            # 2) 前置点名：「让爱尔奎特唱…」「爱尔奎特也唱一下…」「请七海帮我来首…」
+            lead = re.compile(
+                rf"(?:{_SINGER_PRE_VERB}\s*)?(?P<who>{alias_alt})\s*{_SINGER_LEAD_FILLER}(?={_SING_VERB_LOOKAHEAD})",
                 re.I,
-            )
+            ).search(cleaned_body, 0, quoted_start if quoted_start >= 0 else len(cleaned_body))
             if lead:
                 matched_singer = match_character_name(lead.group("who"), roster)
                 cleaned_body = (cleaned_body[:lead.start()] + cleaned_body[lead.end():]).strip()
 
-    match = _SING_RE.search(cleaned_body)
+    match = initial if cleaned_body == body else _SING_RE.search(cleaned_body)
     if not match:
         return None, ""
-    verb = str(match.group("verb") or "")
+    verb = match.group("verb")
     bare = verb in ("唱", "想听")
-    if bare and _NOT_SING_RE.search(cleaned_body):
+    quoted = match.group("quoted")
+    guard_text = (
+        cleaned_body[:match.start("quoted")] + " " + cleaned_body[match.end("quoted"):]
+        if quoted else cleaned_body
+    )
+    if _NOT_SING_RE.search(guard_text) and (bare or not _ORDER_RE.search(guard_text)):
         return None, ""
-    if _NOT_SING_RE.search(cleaned_body) and not _ORDER_RE.search(cleaned_body):
-        return None, ""
-    title = match.group(2).strip(" 　《》「」\"“”")
+    if quoted:
+        return (quoted[1:-1], matched_singer) if quoted[1:-1].strip() else (None, "")
+
+    title = match.group("unquoted").strip()
     if verb == "想听" and title[:1] in ("你", "他", "她", "它", "说"):
         return None, ""       # 「我想听你说…」不是点歌
 
     if aliases and not matched_singer:
-        alias_alt = "|".join(re.escape(a) for a, _ in aliases)
         tail = re.search(
-            rf"[，,\s]*(?:让|请|叫|由)\s*(?P<who>{alias_alt})\s*(?:来|去)?\s*(?:唱(?:一下|一首|吧|吗)?)?$",
+            rf"[，,\s]*{_SINGER_PRE_VERB}\s*(?P<who>{alias_alt})\s*{_SINGER_TAIL_FILLER}\s*(?:唱(?:一下|一遍|一次|一首|吧|吗)?)?$",
             title,
             re.I,
         )
         if tail:
             matched_singer = match_character_name(tail.group("who"), roster)
-            title = title[:tail.start()].strip(" 　《》「」\"“”,，")
+            title = title[:tail.start()].rstrip()
 
     # 「恋爱循环 原调」→ 歌名只留歌名，"原调"是要求不是歌名的一部分
-    title = re.sub(r"(原调|原\s*key|不要移调|别移调|别降调|不用降|保留原调)", "", title, flags=re.I)
-    title = re.sub(r"(吧|呗|好不好|可以吗|啊|呀)$", "", title).strip()
-    return (title.strip() or None), matched_singer
+    title = _PITCH_OFF_RE.sub("", title).strip()
+    title = re.sub(r"(?:吧|呗|好不好|可以吗|行不行|行吗|好吗|吗|呢|啊|呀)+\s*[。！？!?]*$", "", title).rstrip()
+    # 假名标题保留句号，ASCII 感叹号可直接作为歌名的一部分。
+    sentence_end = "！？?" if re.search(r"[\u3041-\u30fa]", title) else "。！？?"
+    title = title.rstrip(sentence_end).rstrip()
+    return (title, matched_singer) if title else (None, "")
 
 
 def sing_query_of(text: str) -> str | None:

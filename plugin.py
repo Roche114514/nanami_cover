@@ -29,12 +29,13 @@ from sdk.plugin import PluginBase
 
 from .cover import (
     CoverJob, CoverRunner, CoverSettings, SettingsStore,
-    character_aliases, match_character_name, parse_sing_request, sing_query_of,
+    character_aliases, match_character_name, parse_sing_request, resolve_alias_overrides, sing_query_of,
 )
 from .cover import _SVC_KEYS, _conversion_engine, _looks_like_path, wants_original_pitch
 from .cache import CoverCache
 from . import downloads, svc, svc_setup
 from .lyrics import (
+    CALIBRATION_VERSION,
     HostLyricAdapter,
     LyricDisplayController,
     calibrate_offset,
@@ -62,7 +63,7 @@ PLUGIN_DESCRIPTION = (
 
 class NanamiCoverPlugin(PluginBase):
     plugin_id = PLUGIN_ID
-    plugin_version = "0.9.3"
+    plugin_version = "0.9.4"
     plugin_name = "七海千秋 · 唱歌"
 
     def __init__(self) -> None:
@@ -78,6 +79,7 @@ class NanamiCoverPlugin(PluginBase):
         self._play_until: float = 0.0
         self._started_turn: str = ""
         self._last_title: str = ""
+        self._last_request_key: tuple[str, str] = ("", "")
         self._last_submit_at: float = 0.0
         self._handled_message: str = ""
         self._session_characters: tuple[str, ...] = ()
@@ -188,23 +190,24 @@ class NanamiCoverPlugin(PluginBase):
         if fingerprint and fingerprint == self._handled_message:
             return            # 同一条消息只处理一次（before_chat 可能被调多次）
         self._handled_message = fingerprint
-        # 同一首歌还在队列里就不重复排（避免一句话被拆成两次触发）
-        if title == self._last_title and self._queue is not None and self._queue.pending_count() > 0:
-            return
-        # 防抖 20 秒：以前写的是"同一首永久忽略"，导致过一会儿再点同一首毫无反应
-        if title == self._last_title and time.time() - self._last_submit_at < 20.0:
-            return
         explicit_singer = bool(matched_singer)
         singer = matched_singer or self._default_singer(settings)
+        request_key = (title, singer)
+        # 同一角色点同一首歌还在队列里就不重复排（避免一句话被拆成两次触发）
+        if request_key == self._last_request_key and self._queue is not None and self._queue.pending_count() > 0:
+            return
+        # 防抖 20 秒：按 (歌名, 歌手) 区分，允许紧接着点同一首歌给不同角色唱
+        if request_key == self._last_request_key and time.time() - self._last_submit_at < 20.0:
+            return
         source = "local" if _looks_like_path(title) else settings.source
         if wants_original_pitch(str(context.messages[-1].get("content") or "")) or wants_original_pitch(title):
-            title = re.sub(r"(原调|原key|不要移调|别移调|别降调|保留原调)", "", title, flags=re.I).strip() or title
             accepted, note = self._submit(title, source, pitch_mode="off",
                                           singer=singer, explicit_singer=explicit_singer)
         else:
             accepted, note = self._submit(title, source, singer=singer, explicit_singer=explicit_singer)
         self._started_turn = title
         self._last_title = title
+        self._last_request_key = (title, singer)
         self._last_submit_at = time.time()
         if accepted:
             logger.info("nanami_cover: %s (singer=%s)", note, singer)
@@ -343,12 +346,39 @@ class NanamiCoverPlugin(PluginBase):
             for alias in rec["raw_aliases"]:
                 alias_owners.setdefault(alias.casefold(), set()).add(rec["name"])
 
+        settings = self._store.get() if self._store else CoverSettings()
+        canonical_names = {name.casefold(): name for name in records_by_name}
+        overrides: dict[str, tuple[str, str]] = {}
+        for alias, target in resolve_alias_overrides(settings.singer_aliases):
+            target_key = target.casefold()
+            name = target if target in records_by_name else canonical_names.get(target_key)
+            if name is None:
+                owners = alias_owners.get(target_key, set()) | {
+                    rec["name"] for rec in records_by_name.values() if rec["prefix"].casefold() == target_key
+                }
+                if len(owners) > 1:
+                    continue
+                name = next(iter(owners), target)
+            if name not in records_by_name:
+                records_by_name[name] = {
+                    "name": name,
+                    "prefix": "",
+                    "voice_paths": [],
+                    "in_session": False,
+                    "raw_aliases": [name],
+                }
+                canonical_names[name.casefold()] = name
+            overrides[alias.casefold()] = (alias, name)
+
         out: list[dict[str, Any]] = []
         for rec in records_by_name.values():
+            name = rec["name"]
             unique_aliases = [
                 a for a in rec["raw_aliases"]
-                if a.casefold() == rec["name"].casefold() or len(alias_owners.get(a.casefold(), ())) == 1
+                if a.casefold() not in overrides
+                and (a.casefold() == name.casefold() or len(alias_owners.get(a.casefold(), ())) == 1)
             ]
+            unique_aliases.extend(alias for alias, owner in overrides.values() if owner == name)
             out.append({**rec, "aliases": unique_aliases})
         return out
 
@@ -454,7 +484,13 @@ class NanamiCoverPlugin(PluginBase):
             voice_label = ""
         else:
             voice_label = Path(settings.rvc_model).stem
-        settings = replace(settings, conversion_engine=engine, svc_ref_audio=ref, skip_rvc=effective_skip_rvc)
+        settings = replace(
+            settings,
+            character_name=effective_singer,
+            conversion_engine=engine,
+            svc_ref_audio=ref,
+            skip_rvc=effective_skip_rvc,
+        )
         profile = _profile(settings, source, effective_skip_rvc, pitch_mode)
         keys = CoverCache.keys_for(title, source)
         if settings.cache and not bypass_cache and self._cache is not None:
@@ -832,6 +868,10 @@ class NanamiCoverPlugin(PluginBase):
                 "fields": [
                     {"key": "character_name", "label": "角色名", "type": "text",
                      "defaultValue": current.character_name},
+                    {"key": "singer_aliases", "label": "角色别名映射", "type": "text", "span": "full",
+                     "defaultValue": current.singer_aliases,
+                     "description": "点歌时用别名指定歌手。支持「别名=正式角色名」或「正式角色名: 别名1, 别名2」，多条用分号隔开。",
+                     "placeholder": "希耶尔=谜之代行者C.I.E.L; 公主=爱尔奎特·布伦史塔德"},
                     {"key": "app_root", "label": "流水线安装目录", "type": "text",
                      "defaultValue": current.app_root, "span": "full",
                      "placeholder": "里面要有 live/music_cover_pipeline.py"},
@@ -870,6 +910,7 @@ class NanamiCoverPlugin(PluginBase):
         self._refresh_schema(cfg, root=root, catalog=catalog, ref=ref)
         return {
             "character_name": cfg.character_name,
+            "singer_aliases": cfg.singer_aliases,
             "app_root": cfg.app_root,
             "runner_python": cfg.runner_python,
             **{key: getattr(cfg, key) for key in _SVC_KEYS},
@@ -912,6 +953,7 @@ class NanamiCoverPlugin(PluginBase):
 
         patch = {
             "character_name": str(values.get("character_name") or "").strip(),
+            "singer_aliases": values.get("singer_aliases"),
             "app_root": str(values.get("app_root") or "").strip(),
             "runner_python": str(values.get("runner_python") or "").strip(),
             "skip_uvr": not _bool("uvr", True),
@@ -1516,6 +1558,19 @@ class NanamiCoverPlugin(PluginBase):
                     ):
                         loaded = load_lyrics(original_sidecar)
                 if loaded is not None:
+                    if (
+                        loaded.source not in ("local_lrc", "local_srt", "local_vtt")
+                        and loaded.calibration != CALIBRATION_VERSION
+                    ):
+                        vocal_path = _manifest_vocal_path(job.job_dir)
+                        if vocal_path:
+                            loaded.offset = loaded.raw_offset
+                            calibrate_offset(loaded, vocal_path)
+                            save_lyrics(lyrics_file, loaded)
+                            logger.info(
+                                "nanami_cover: 重新校准歌词偏移《%s》（偏移=%.2fs）",
+                                title, loaded.offset,
+                            )
                     self._lyrics.attach_track(track.id, loaded)
                 else:
                     vocal_path = _manifest_vocal_path(job.job_dir)
@@ -1686,7 +1741,7 @@ def _pick_song(
         if str(message.get("role") or "") != "user":
             continue
         raw = str(message.get("content") or "")
-        body = _strip_injected(raw)
+        body = _strip_injected(raw, keep_plain_lines=True)
         if not body:
             return "", "", ""
         query, singer = parse_sing_request(body, roster)
@@ -1694,7 +1749,7 @@ def _pick_song(
     return "", "", ""
 
 
-def _strip_injected(text: str) -> str:
+def _strip_injected(text: str, *, keep_plain_lines: bool = False) -> str:
     """去掉可能被别的插件拼进用户消息里的外壳（时间戳、卡片行），只留人话。"""
     body = str(text or "")
     # 去掉开头的「[本地时间 …]」这类前缀
@@ -1705,9 +1760,10 @@ def _strip_injected(text: str) -> str:
         body = body[end + 1:].lstrip("\n 　")
     # 卡片是整段括号说明时，取最后一行（她的话/他的话通常贴在最末）
     lines = [line.strip() for line in body.splitlines() if line.strip()]
-    if len(lines) > 1:
+    card_prefixes = ("（", "(", "【", "[")
+    if len(lines) > 1 and (not keep_plain_lines or lines[0].startswith(card_prefixes)):
         for line in reversed(lines):
-            if not line.startswith(("（", "(", "【", "[")):
+            if not line.startswith(card_prefixes):
                 return line
         return lines[-1]
     return body.strip()
@@ -1919,7 +1975,7 @@ def _manifest_vocal_path(job_dir: str) -> str:
     try:
         data = json.loads(manifest.read_text(encoding="utf-8"))
         if isinstance(data, dict):
-            for key in ("dereverb", "vocals"):
+            for key in ("vocals", "dereverb"):
                 cand = str(data.get(key) or "").strip()
                 if cand and Path(cand).is_file():
                     return cand

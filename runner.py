@@ -1198,7 +1198,7 @@ class HeavyLock:
         while True:
             try:
                 handle = open(self.path, "x")
-                handle.write(str(__import__("os").getpid()) + chr(10))
+                handle.write(f"{os.getpid()}\n")
                 handle.close()
                 self._held = True
                 return self

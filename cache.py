@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -45,6 +46,11 @@ def bvid_of(text: str) -> str:
     return match.group(1) if match else ""
 
 
+def _profile_key(key: str, profile: str) -> str:
+    digest = hashlib.sha1(str(profile or "").encode("utf-8", "replace")).hexdigest()[:12]
+    return f"{key}@{digest}"
+
+
 class CoverCache:
     """成品索引。所有写操作都加锁 + 原子替换。"""
 
@@ -69,21 +75,22 @@ class CoverCache:
         """命中就返回那条记录（并确认成品文件还在）。"""
         with self._lock:
             for key in keys:
-                entry = self._entries.get(key)
-                if not entry:
-                    continue
-                if str(entry.get("profile") or "") != profile:
-                    continue
-                path = Path(str(entry.get("output") or ""))
-                if not path.is_file():
-                    logger.info("nanami_cover: 缓存记录指向的成品没了，丢掉 %s", path)
-                    self._entries.pop(key, None)
+                for slot in (_profile_key(key, profile), key):
+                    entry = self._entries.get(slot)
+                    if not entry:
+                        continue
+                    if str(entry.get("profile") or "") != profile:
+                        continue
+                    path = Path(str(entry.get("output") or ""))
+                    if not path.is_file():
+                        logger.info("nanami_cover: 缓存记录指向的成品没了，丢掉 %s", path)
+                        self._entries.pop(slot, None)
+                        self._save_locked()
+                        continue
+                    entry["hits"] = int(entry.get("hits") or 0) + 1
+                    entry["last_hit_at"] = time.time()
                     self._save_locked()
-                    continue
-                entry["hits"] = int(entry.get("hits") or 0) + 1
-                entry["last_hit_at"] = time.time()
-                self._save_locked()
-                return dict(entry)
+                    return dict(entry)
         return None
 
     # ── 存 ──────────────────────────────────────────────────────────────
@@ -105,7 +112,7 @@ class CoverCache:
         with self._lock:
             for key in keys:
                 if key.split(":")[-1]:
-                    self._entries[key] = dict(record)
+                    self._entries[_profile_key(key, profile)] = dict(record)
             self._trim_locked()
             self._save_locked()
         logger.info("nanami_cover: 已记入缓存 %s", path.name)
