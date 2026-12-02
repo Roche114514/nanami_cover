@@ -22,6 +22,8 @@ else:
     # Give the standard library's queue module precedence over the plugin queue.
     sys.path.append(sys.path.pop(0))
 
+RATE = 44100
+
 
 def log(message):
     print(f"SVC：{message}", flush=True)
@@ -401,13 +403,54 @@ def semantic_encode(wave16, semantic_fn):
     return torch.cat(parts, dim=1)
 
 
+def select_vocoder_precision(fp16: bool, cuda_available: bool, bf16_supported: bool,
+                             force_fp32: bool = False) -> tuple[bool, str]:
+    if fp16 and cuda_available and bf16_supported and not force_fp32:
+        return True, "bfloat16"
+    return False, "float32"
+
+
+def prepare_reference_audio(reference, rate=RATE, max_seconds=7.5):
+    import numpy as np
+    if __package__:
+        from .svc_audio import trim_silence
+    else:
+        from svc_audio import trim_silence
+
+    reference = trim_silence(reference)
+    limit = max(1, round(svc.bounded_number(max_seconds, 7.5, 4.0, 12.0) * rate))
+    final_start = len(reference) - limit
+    if final_start <= 0:
+        return reference
+    starts = np.arange(0, final_start, max(1, round(0.25 * rate)))
+    starts = np.append(starts, final_start)
+    energy = np.concatenate(([0.0], np.cumsum(np.square(reference, dtype=np.float64))))
+    start = starts[np.argmax(energy[starts + limit] - energy[starts])]
+    return reference[start:start + limit]
+
+
+def is_silent_chunk(chunk_audio, ref_level, *, abs_peak_floor=1e-3, rel_db=-42.0) -> bool:
+    import numpy as np
+
+    if len(chunk_audio) == 0:
+        return True
+    peak_level = float(np.max(np.abs(chunk_audio)))
+    rms_level = float(np.sqrt(np.mean(np.square(chunk_audio, dtype=np.float64))))
+    return peak_level < abs_peak_floor and rms_level <= ref_level * 10 ** (rel_db / 20)
+
+
 class Converter:
     def __init__(self, inference, models, reference, fp16):
         self.model, self.semantic, self.f0, self.vocoder, self.style_model, mel, config = models
         self.device = inference.device
         self.hop = config["hop_size"]
         self.fp16 = fp16
-        self.vocoder_half = False
+        cuda = torch.device(self.device).type == "cuda" and torch.cuda.is_available()
+        bf16 = (cuda and torch.cuda.get_device_capability(self.device)[0] >= 8
+                and torch.cuda.is_bf16_supported())
+        force_fp32 = os.environ.get("NANAMI_COVER_FP32", "").strip().lower() in ("1", "true", "yes", "on")
+        self.vocoder_half, dtype = select_vocoder_precision(fp16, cuda, bf16, force_fp32)
+        self.vocoder_dtype = getattr(torch, dtype)
         ref = self.as_tensor(reference)
         ref16 = self.resample(ref)
         self.ref_mel = mel(ref)
@@ -442,7 +485,7 @@ class Converter:
                 combined, lengths, self.ref_mel, self.style, None, steps, inference_cfg_rate=cfg,
             )
         mel = mel[:, :, self.ref_mel.shape[-1]:].float()
-        with torch.autocast("cuda", dtype=torch.float16, enabled=self.vocoder_half):
+        with torch.autocast("cuda", dtype=self.vocoder_dtype, enabled=self.vocoder_half):
             wave = self.vocoder(mel)
         if self.vocoder_half and not bool(torch.isfinite(wave).all()):
             log("BigVGAN 半精度输出无效，切换全精度")
@@ -450,25 +493,35 @@ class Converter:
             wave = self.vocoder(mel)
         return wave.reshape(-1).float().cpu().numpy()
 
-    def convert(self, source, pitch, steps, cfg, on_chunk):
+    def convert(self, source, pitch, steps, cfg, on_chunk, *, song_active_level=None):
         frames = max(4, math.ceil(len(source) / self.hop))
-        wave16 = self.resample(self.as_tensor(fit(source, frames * self.hop)))
-        condition = self.condition(wave16, frames, fit(pitch, wave16.shape[-1] // 160 + 1))
+        ref_level = active_rms(source) if song_active_level is None else song_active_level
+        condition = None
         result = np.empty(frames * self.hop, dtype=np.float32)
         overlap = 16 * self.hop
         fade = np.sin(np.linspace(0, np.pi / 2, overlap, dtype=np.float32)) ** 2
+        skipped_chunks = 0
         for start in range(0, frames, self.max_source_frames - 16):
             end = min(frames, start + self.max_source_frames)
-            on_chunk()
-            wave = self.predict(condition[:, start:end], steps, cfg)
-            if len(wave) != (end - start) * self.hop:
-                raise ValueError("BigVGAN 输出长度与跳步大小不符")
             left, right = start * self.hop, end * self.hop
+            on_chunk()
+            if is_silent_chunk(source[left:right], ref_level):
+                wave = np.zeros(right - left, dtype=np.float32)
+                skipped_chunks += 1
+            else:
+                if condition is None:
+                    wave16 = self.resample(self.as_tensor(fit(source, frames * self.hop)))
+                    condition = self.condition(wave16, frames, fit(pitch, wave16.shape[-1] // 160 + 1))
+                wave = self.predict(condition[:, start:end], steps, cfg)
+                if len(wave) != right - left:
+                    raise ValueError("BigVGAN 输出长度与跳步大小不符")
             if start:
                 wave[:overlap] = wave[:overlap] * fade + result[left:left + overlap] * (1 - fade)
             result[left:right] = wave
             if end == frames:
                 break
+        if skipped_chunks:
+            log(f"跳过 {skipped_chunks} 个静音分段")
         return result[:len(source)]
 
     def chunk_count(self, length):
@@ -477,15 +530,15 @@ class Converter:
 
 
 def _load_audio_dependencies():
-    global np, torch, torchaudio, RATE, active_rms, fit, mono, peak, read_audio, runs, trim_silence, write_audio
+    global np, torch, torchaudio, active_rms, fit, mono, peak, read_audio, runs, write_audio
     import numpy as np
     import torch
     import torchaudio
 
     if __package__:
-        from .svc_audio import RATE, active_rms, fit, mono, peak, read_audio, runs, trim_silence, write_audio
+        from .svc_audio import active_rms, fit, mono, peak, read_audio, runs, write_audio
     else:
-        from svc_audio import RATE, active_rms, fit, mono, peak, read_audio, runs, trim_silence, write_audio
+        from svc_audio import active_rms, fit, mono, peak, read_audio, runs, write_audio
 
 
 def convert(args, inference):
@@ -503,9 +556,7 @@ def convert(args, inference):
     except (AttributeError, ImportError, OSError, SyntaxError, TypeError, ValueError) as exc:
         log(f"使用 Seed-VC 原版注意力（{exc}）")
     source = mono(read_audio(args.source))
-    reference = mono(read_audio(args.reference))
-    if len(reference) > 12 * RATE:
-        reference = trim_silence(reference)[:12 * RATE]
+    reference = prepare_reference_audio(mono(read_audio(args.reference)), max_seconds=args.max_ref_seconds)
     if not len(source) or len(reference) < RATE // 4 or peak(reference) < 10 ** (-45 / 20):
         raise ValueError("源人声为空，或参考干声有效时长不足")
     target_rms = 10 ** (-21.0 / 20.0)
@@ -553,9 +604,11 @@ def convert(args, inference):
                 current += 1
                 log(f"转换分段 {current}/{total}…")
 
+            song_active_level = active_rms(source)
             for left, right in islands:
                 first, last = round(left * 100 / RATE), math.floor(right * 100 / RATE) + 1
-                wave = converter.convert(source[left:right], pitch[first:last], args.steps, args.cfg_rate, on_chunk)
+                wave = converter.convert(source[left:right], pitch[first:last], args.steps, args.cfg_rate, on_chunk,
+                                         song_active_level=song_active_level)
                 fade = np.sin(np.linspace(0, np.pi / 2, min(len(wave) // 2, round(0.02 * RATE)))) ** 2
                 if len(fade) and left:
                     wave[:len(fade)] *= fade
@@ -607,6 +660,7 @@ def main(argv=None):
     parser.add_argument("--cfg-rate", type=float, default=svc.DEFAULT_CFG_RATE)
     parser.add_argument("--pitch-shift", type=int, default=0)
     parser.add_argument("--fp16", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--max-ref-seconds", type=float, default=7.5)
     parser.add_argument("--f0-clean", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--probe", action="store_true")
     parser.add_argument("--parent-pid", type=int, help=argparse.SUPPRESS)

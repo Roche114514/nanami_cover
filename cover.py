@@ -45,19 +45,19 @@ except Exception:  # noqa: BLE001  # 子进程/独立运行时没有 sdk
 # 早先写成 (?:唱|来|点)(?:一|个|首)? 会把"首"剩进歌名里（"唱一首X" → "首X"）。
 # 点歌的动词短语。光有「唱一首」不够——实测用户会说「再唱一遍 雨爱司凤版」「唱雨爱」，
 # 这两种以前都不认，表现就是「说了点歌没反应」。
-_SING_RE = re.compile(
+_SING_RE = (
     # 先锁定动词，避免完整点歌短语回退成单字「唱」。
     r"(?=(?P<verb>再唱一遍|再唱一次|唱一遍|唱一次|唱一首|唱首|唱一个|唱个|唱一下|唱唱看"
     r"|来一首|来首|来一段|点一首|点首|点个|点歌|想听|唱))(?P=verb)[^\S\r\n]*"
     r'(?:(?P<quoted>《[^》\r\n]{1,80}》|「[^」\r\n]{1,80}」|"[^"\r\n]{1,80}"|“[^”\r\n]{1,80}”)'
     r'|(?P<unquoted>(?![\s《「“])[^，,》」"”\r\n]{1,60})'
-    r'(?=[，,》」"”。！？!?\r\n]|吧|呗|好不好|可以吗|行不行|行吗|好吗|吗|呢|啊|呀|$))',
+    r'(?=[，,》」"”。！？!?\r\n]|吧|呗|好不好|可以吗|行不行|行吗|好吗|吗|呢|啊|呀|$))'
 )
 # 本地文件："唱这首 <盘符>:/music/x.mp3" / "把 <盘符>:/music/x.mp3 唱一下"
-_LOCAL_RE = re.compile(r"([A-Za-z]:[\/][^\s，。！？!?\"”」]+?\.(?:wav|mp3|flac|m4a|aac|ogg|opus|wma))", re.I)
+_LOCAL_RE = r"([A-Za-z]:[\/][^\s，。！？!?\"”」]+?\.(?:wav|mp3|flac|m4a|aac|ogg|opus|wma))"
 
 # 明显不是在点歌（问能力、问好不好听、问原因）
-_NOT_SING_RE = re.compile(
+_NOT_SING_RE = (
     r"会唱|能唱|爱唱|喜欢唱|好听|怎么样|为什么|可以吗|会不会|能不能"
     r"|唱得|唱的|唱完|唱着|唱了|唱错|唱跑|唱崩|唱走|唱过|唱什么|唱哪"
     r"|很棒|真棒|太棒|真好|不错"
@@ -65,9 +65,9 @@ _NOT_SING_RE = re.compile(
 # 带量词的说法本身就够明确，不需要再过一遍否定表；
 # 只有光秃秃一个「唱」字时才要求整句没有疑问口径。
 # 「原调」「别降调」——用户明确要求保持原曲音高时，这次不移调
-_PITCH_OFF_RE = re.compile(r"原调|原key|原\s*key|不要移调|别移调|别降调|不用降|保留原调", re.I)
+_PITCH_OFF_RE = r"原调|原key|原\s*key|不要移调|别移调|别降调|不用降|保留原调"
 
-_ORDER_RE = re.compile(
+_ORDER_RE = (
     r"(?:再唱一遍|再唱一次|唱一遍|唱一次|唱一首|唱首|唱一个|唱个|唱一下|唱唱看"
     r"|来一首|来首|来一段|点一首|点首|点个|点歌|想听)"
 )
@@ -430,13 +430,13 @@ def _yaml_scalar(value: Any) -> str:
 
 def _set_scalar(lines: list[str], key: str, rendered: str, *, replace_block: bool = False) -> list[str]:
     """替换顶层 `key: value`，保留缩进与行尾注释；没有这个键就追加到最后。"""
-    pattern = re.compile(r"^(\s*)" + re.escape(key) + r":(\s*)(.*)$")
+    pattern = r"^(\s*)" + re.escape(key) + r":(\s*)(.*)$"
     block_indent = min(
         (len(line) - len(line.lstrip()) for line in lines if line.strip() and not line.lstrip().startswith("#")),
         default=0,
     ) if replace_block else 0
     for index, line in enumerate(lines):
-        found = pattern.match(line)
+        found = re.match(pattern, line)
         if not found or (replace_block and len(found.group(1)) != block_indent):
             continue
         tail = found.group(3)
@@ -839,7 +839,7 @@ class CoverRunner:
         if cache is not None:
             env.update(svc.cache_environment(cache))
         proc = subprocess.Popen(
-            [str(python), str(self._script), "--app-root", str(root), "--serve", "--engine", cfg.conversion_engine],
+            [str(python), "-B", str(self._script), "--app-root", str(root), "--serve", "--engine", cfg.conversion_engine],
             cwd=str(root), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace", bufsize=1, env=env,
             **_no_window(),
@@ -1034,7 +1034,7 @@ def _no_window() -> dict[str, Any]:
 
 def wants_original_pitch(text: str) -> bool:
     """用户是不是明确要「原调」——那就别动音高。"""
-    return bool(_PITCH_OFF_RE.search(str(text or "")))
+    return bool(re.search(_PITCH_OFF_RE, str(text or ""), re.I))
 
 
 def _looks_like_path(text: str) -> bool:
@@ -1151,10 +1151,10 @@ def parse_sing_request(
 
     matched_singer = ""
     aliases = _sorted_roster_aliases(roster) if roster else []
-    initial = _SING_RE.search(body)
+    initial = re.search(_SING_RE, body)
     quoted_start, quoted_end = initial.span("quoted") if initial else (-1, -1)
 
-    local = _LOCAL_RE.search(body)
+    local = re.search(_LOCAL_RE, body, re.I)
     if local and not quoted_start <= local.start() < quoted_end:
         if aliases:
             prefix_text = body[:local.start()]
@@ -1175,20 +1175,21 @@ def parse_sing_request(
             cleaned_body,
             re.I,
         )
-        if tail_body and _ORDER_RE.search(cleaned_body[:tail_body.start()]):
+        if tail_body and re.search(_ORDER_RE, cleaned_body[:tail_body.start()]):
             matched_singer = match_character_name(tail_body.group("who"), roster)
             cleaned_body = cleaned_body[:tail_body.start()].strip()
         else:
             # 2) 前置点名：「让爱尔奎特唱…」「爱尔奎特也唱一下…」「请七海帮我来首…」
-            lead = re.compile(
+            lead = re.search(
                 rf"(?:{_SINGER_PRE_VERB}\s*)?(?P<who>{alias_alt})\s*{_SINGER_LEAD_FILLER}(?={_SING_VERB_LOOKAHEAD})",
+                cleaned_body[:quoted_start] if quoted_start >= 0 else cleaned_body,
                 re.I,
-            ).search(cleaned_body, 0, quoted_start if quoted_start >= 0 else len(cleaned_body))
+            )
             if lead:
                 matched_singer = match_character_name(lead.group("who"), roster)
                 cleaned_body = (cleaned_body[:lead.start()] + cleaned_body[lead.end():]).strip()
 
-    match = initial if cleaned_body == body else _SING_RE.search(cleaned_body)
+    match = initial if cleaned_body == body else re.search(_SING_RE, cleaned_body)
     if not match:
         return None, ""
     verb = match.group("verb")
@@ -1198,7 +1199,7 @@ def parse_sing_request(
         cleaned_body[:match.start("quoted")] + " " + cleaned_body[match.end("quoted"):]
         if quoted else cleaned_body
     )
-    if _NOT_SING_RE.search(guard_text) and (bare or not _ORDER_RE.search(guard_text)):
+    if re.search(_NOT_SING_RE, guard_text) and (bare or not re.search(_ORDER_RE, guard_text)):
         return None, ""
     if quoted:
         return (quoted[1:-1], matched_singer) if quoted[1:-1].strip() else (None, "")
@@ -1218,7 +1219,7 @@ def parse_sing_request(
             title = title[:tail.start()].rstrip()
 
     # 「恋爱循环 原调」→ 歌名只留歌名，"原调"是要求不是歌名的一部分
-    title = _PITCH_OFF_RE.sub("", title).strip()
+    title = re.sub(_PITCH_OFF_RE, "", title, flags=re.I).strip()
     title = re.sub(r"(?:吧|呗|好不好|可以吗|行不行|行吗|好吗|吗|呢|啊|呀)+\s*[。！？!?]*$", "", title).rstrip()
     # 假名标题保留句号，ASCII 感叹号可直接作为歌名的一部分。
     sentence_end = "！？?" if re.search(r"[\u3041-\u30fa]", title) else "。！？?"

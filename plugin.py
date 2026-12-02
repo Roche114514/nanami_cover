@@ -33,7 +33,7 @@ from .cover import (
 )
 from .cover import _SVC_KEYS, _conversion_engine, _looks_like_path, wants_original_pitch
 from .cache import CoverCache
-from . import downloads, svc, svc_setup
+from . import downloads, svc, svc_setup, trt_setup
 from .lyrics import (
     CALIBRATION_VERSION,
     HostLyricAdapter,
@@ -63,7 +63,7 @@ PLUGIN_DESCRIPTION = (
 
 class NanamiCoverPlugin(PluginBase):
     plugin_id = PLUGIN_ID
-    plugin_version = "0.9.4"
+    plugin_version = "0.9.5"
     plugin_name = "七海千秋 · 唱歌"
 
     def __init__(self) -> None:
@@ -675,6 +675,14 @@ class NanamiCoverPlugin(PluginBase):
                                          run=self._probe_svc),
                     FrontendConfigAction(id="svc_setup_status", label="检查一键配置状态", order=12.1,
                                          run=self._svc_setup_status),
+                    FrontendConfigAction(id="trt_status", label="检查 TensorRT 状态", order=12.3,
+                                         run=self._trt_status),
+                    FrontendConfigAction(id="setup_trt", label="一键配置 TensorRT", order=12.4,
+                                         run=self._setup_trt),
+                    FrontendConfigAction(id="disable_trt", label="停用 TensorRT", order=12.5,
+                                         run=self._disable_trt),
+                    FrontendConfigAction(id="enable_trt", label="启用 TensorRT", order=12.6,
+                                         run=self._enable_trt),
                     FrontendConfigAction(id="setup_svc_env", label="一键配置 SVC 环境", variant="primary", order=12.2,
                                          run=self._setup_svc_env),
                     FrontendConfigAction(id="build_svc_ref", label="一键合成参考干声", order=13.0,
@@ -1030,7 +1038,8 @@ class NanamiCoverPlugin(PluginBase):
         setup = self._inspect_svc_setup(cfg, root=root, force=force, catalog=catalog)
         result = setup["probe"]
         return {"kind": "success" if result["ready"] else "error", "message": result["detail"],
-                "svc": result, "setup": setup, "ref_sources": svc.list_ref_source_dirs(root, catalog=catalog)}
+                "svc": result, "setup": setup, "trt": trt_setup.inspect_trt(cfg, root, force=force),
+                "ref_sources": svc.list_ref_source_dirs(root, catalog=catalog)}
 
     def _svc_setup_status(self, values: Any = None) -> dict[str, Any]:
         result = self._probe_svc(values)
@@ -1073,7 +1082,35 @@ class NanamiCoverPlugin(PluginBase):
         setup = self._inspect_svc_setup(self._store.get() if self._store else cfg)
         result["setup"] = setup
         result["svc"] = setup["probe"]
+        result["trt"] = trt_setup.inspect_trt(cfg, root)
         return result
+
+    def _trt_status(self, values: Any = None) -> dict[str, Any]:
+        cfg = self._svc_probe_config(values)
+        root = _installed_root(cfg)
+        force = isinstance(values, dict) and _as_bool(values.get("force", False))
+        if force:
+            trt_setup.get_manifest(allow_remote=True, force=True)
+        status = trt_setup.inspect_trt(cfg, root, force=force)
+        return {"kind": "info", "message": status["detail"], "trt": status, "downloads": downloads.snapshot()}
+
+    def _setup_trt(self, values: Any = None) -> dict[str, Any]:
+        chosen = values if isinstance(values, dict) else {}
+        cfg = self._svc_probe_config(chosen)
+        root = _installed_root(cfg)
+        result = trt_setup.start(cfg, root, _work_dir(), rebuild=_as_bool(chosen.get("rebuild", False)),
+                                 experimental=_as_bool(chosen.get("experimental", False)))
+        return {**result, "trt": trt_setup.inspect_trt(cfg, root)}
+
+    def _disable_trt(self, values: Any = None) -> dict[str, Any]:
+        cfg = self._svc_probe_config(values)
+        root = _installed_root(cfg)
+        return {**trt_setup.disable(root), "trt": trt_setup.inspect_trt(cfg, root)}
+
+    def _enable_trt(self, values: Any = None) -> dict[str, Any]:
+        cfg = self._svc_probe_config(values)
+        root = _installed_root(cfg)
+        return {**trt_setup.enable(root), "trt": trt_setup.inspect_trt(cfg, root)}
 
     def _build_svc_ref(self, values: Any = None) -> dict[str, Any]:
         values = values if isinstance(values, dict) else {}
@@ -1332,6 +1369,8 @@ class NanamiCoverPlugin(PluginBase):
     def _download_selected_model(self, values: Any) -> dict[str, Any]:
         picked = values if isinstance(values, dict) else {}
         explicit = str(picked.get("model") or "").strip()
+        if explicit == trt_setup.TASK_ID:
+            return self._setup_trt(picked)
         if explicit and svc_setup.is_setup_task(explicit):
             return self._setup_svc_env({**picked, "task_id": explicit})
         if explicit and not downloads.safe_filename(explicit):
@@ -1713,7 +1752,7 @@ def _append_system(messages: list[dict[str, Any]], text: str) -> None:
     messages.insert(index, {"role": "system", "content": text})
 
 
-_SKIP_RE = re.compile(r"切歌|别唱了|不要唱了|停一下歌|下一首|跳过这首|换一首")
+_SKIP_RE = r"切歌|别唱了|不要唱了|停一下歌|下一首|跳过这首|换一首"
 
 
 def _skip_requested(messages: list[dict[str, Any]]) -> bool:
@@ -1721,7 +1760,7 @@ def _skip_requested(messages: list[dict[str, Any]]) -> bool:
         if str(message.get("role") or "") != "user":
             continue
         body = _strip_injected(str(message.get("content") or ""))
-        return bool(_SKIP_RE.search(body))
+        return bool(re.search(_SKIP_RE, body))
     return False
 
 

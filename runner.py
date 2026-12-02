@@ -149,6 +149,7 @@ _SERVE = False
 _INPROC = False          # True = 重活在本进程里跑（常驻模式的默认行为）
 _JOB_ID: Any = ""
 _SYSTEM_CONFIG: Any = None
+_SVC_PYTHON = ""
 _SEP_HEARTBEAT = 20.0    # 秒：推理中每隔这么久报一次"还在跑"
 # 分离/去混响用 fp16 autocast（权重仍 fp32）。实测单块 238ms → 171ms（约 1.4×）。
 # 想完全按 fp32 跑（比如怀疑音质变了）：设 NANAMI_COVER_FP32=1。
@@ -402,7 +403,7 @@ def reuse_previous_source(bvid: str, work_root: Path, target_dir: Path) -> Path 
     只在 `<work_root>/<BV...>_*/download/source.wav` 里找：目录名带 BV 号、
     文件够大、而且能被 ffmpeg 读出来，才算数。
     """
-    pattern = re.compile(r"^(BV[A-Za-z0-9]+)_\d+$")
+    pattern = r"^(BV[A-Za-z0-9]+)_\d+$"
     best: Path | None = None
     best_mtime = 0.0
     try:
@@ -412,7 +413,7 @@ def reuse_previous_source(bvid: str, work_root: Path, target_dir: Path) -> Path 
     for entry in candidates:
         if not entry.is_dir():
             continue
-        match = pattern.match(entry.name)
+        match = re.match(pattern, entry.name)
         if not match or match.group(1).lower() != str(bvid).lower():
             continue
         source = entry / "download" / "source.wav"
@@ -1036,12 +1037,94 @@ def _trt_fast_path(env_key: str, module_name: str, model_name: str, root: Path) 
     return None
 
 
+def _managed_trt(root: Path, component: str, model_name: str) -> Any | None:
+    if os.environ.get("NANAMI_COVER_TRT", "1").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    from importlib import import_module
+
+    module = import_module(".trt_worker", __package__) if __package__ else import_module("trt_worker")
+    if model_name == module.COMPONENTS[component]["model"] and module.enabled(root, component):
+        return module
+    return None
+
+
+def _managed_trt_sep(root: Path, model_name: str) -> Any | None:
+    return _managed_trt(root, "sep", model_name)
+
+
+def _managed_trt_dereverb(root: Path, model_name: str) -> Any | None:
+    return _managed_trt(root, "dereverb", model_name)
+
+
+def _legacy_roformer(root: Path, component: str, model_name: str) -> Any | None:
+    if os.environ.get("NANAMI_COVER_TRT", "1").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    # A managed disable or circuit breaker also suppresses the legacy engine for the same model.
+    trt = _sibling_module("trt_worker.py")
+    runtime_id = trt.active_runtime(root)
+    if ((trt.install_dir(root, runtime_id) / "disabled").exists()
+            or trt.is_blacklisted(root, component, runtime_id=runtime_id)):
+        return None
+    return _trt_fast_path(f"NANAMI_COVER_{component.upper()}_TRT", f"{component}_trt.py", model_name, root)
+
+
 def dereverb_trt_available(root: Path, model_name: str) -> bool:
-    return _trt_fast_path("NANAMI_COVER_DEREVERB_TRT", "dereverb_trt.py", model_name, root) is not None
+    return bool(_managed_trt_dereverb(root, model_name) or _legacy_roformer(root, "dereverb", model_name))
 
 
 def sep_trt_available(root: Path, model_name: str) -> bool:
-    return _trt_fast_path("NANAMI_COVER_SEP_TRT", "sep_trt.py", model_name, root) is not None
+    return bool(_managed_trt_sep(root, model_name) or _legacy_roformer(root, "sep", model_name))
+
+
+def _run_trt_worker(module: Any, component: str, source: Path, out_dir: Path, root: Path) -> list[Path]:
+    svc = _sibling_module("svc.py")
+    python = svc.resolve_svc_python(_SVC_PYTHON, root)
+    cmd = [str(python), "-B", "-u", str(module.__file__), component, "--root", str(root.resolve()),
+           "--input", str(source.resolve()), "--output-dir", str(out_dir.resolve())]
+    env = svc.python_environment(python, root)
+    payload = _run_stream_worker(cmd, f"TensorRT {component}", timeout=1800.0, heartbeat=_SEP_HEARTBEAT, env=env)
+    return [Path(name) for name in payload["files"]]
+
+
+def _run_managed_trt(module: Any, component: str, source: Path, out_dir: Path, root: Path) -> list[Path]:
+    runtime_id = module.active_runtime(root)
+    signature = module.read_ready(root, component, runtime_id).get("gpu_sig")
+    previous = module.read_blacklist(root, runtime_id).get(component, {}).get(signature)
+    ort = sys.modules.get("onnxruntime")
+    ort_file = getattr(ort, "__file__", "")
+    ort_dir = module.install_dir(root, runtime_id) / "ort"
+    compatible = ort is None or (ort_file and Path(ort_file).resolve().is_relative_to(ort_dir.resolve()))
+    try:
+        if _INPROC and sys.version_info[:2] == (3, 11) and compatible:
+            say = lambda text: emit(type="log", text=f"  {text}")
+            if component == "sep":
+                files = list(module.run_sep(root, source, out_dir, log=say))
+            else:
+                files = [module.run_dereverb(root, source, out_dir, log=say)]
+        else:
+            files = _run_trt_worker(module, component, source, out_dir, root)
+        if len(files) != (2 if component == "sep" else 1):
+            raise RuntimeError("TensorRT 产物数量不符")
+        return _check_stems(files, module.COMPONENTS[component]["label"])
+    except Exception as exc:
+        current = module.read_blacklist(root, runtime_id).get(component, {}).get(signature)
+        # The worker records inference failures. The runner covers worker crashes and invalid output files.
+        unavailable = isinstance(exc, module.TRTUnavailable) or str(exc).startswith("TRTUnavailable:")
+        if signature and current == previous and not unavailable:
+            try:
+                module.record_failure(root, component, signature, str(exc), runtime_id=runtime_id)
+            except OSError as error:
+                emit(type="log", text=f"TensorRT 保护状态写入失败：{error}")
+        raise
+
+
+def _run_trt_sep(module: Any, source: Path, out_dir: Path, root: Path) -> tuple[Path, Path]:
+    vocals, instrumental = _run_managed_trt(module, "sep", source, out_dir, root)
+    return vocals, instrumental
+
+
+def _run_trt_dereverb(module: Any, source: Path, out_dir: Path, root: Path) -> Path:
+    return _run_managed_trt(module, "dereverb", source, out_dir, root)[0]
 
 
 # 产物的两个 stem 是 noreverb / reverb，取 noreverb（干声）。
@@ -1055,16 +1138,20 @@ def dereverb_with_separator(
     sep_overlap: int = 2,
 ) -> Path:
     root = app_root or Path(".")
-    trt_mod = _trt_fast_path("NANAMI_COVER_DEREVERB_TRT", "dereverb_trt.py", model_name, root)
+    managed = _managed_trt_dereverb(root, model_name)
+    trt_mod = managed or _legacy_roformer(root, "dereverb", model_name)
     if trt_mod is not None:
         try:
             emit(type="log", text=f"去混响（TensorRT 加速）：{model_name}")
-            return trt_mod.dereverb(
+            if managed:
+                return _run_trt_dereverb(managed, source, out_dir, root)
+            dry = trt_mod.dereverb(
                 source,
                 out_dir,
                 log=lambda text: emit(type="log", text=f"  {text}"),
                 app_root=root,
             )
+            return _check_stems([dry], "去混响")[0]
         except Exception as exc:  # noqa: BLE001
             emit(type="log", text=f"去混响 TRT 加速失败，回退 audio-separator：{type(exc).__name__}: {exc}")
             _free_gpu()
@@ -1211,7 +1298,7 @@ class HeavyLock:
                         continue
                 except OSError:
                     pass
-                if _time.time() - started > self.timeout:
+                if _time.time() - started >= self.timeout:
                     raise RuntimeError("等另一个重任务等太久了（6 分钟），先不跑")
                 emit(type="log", text="  另一个重任务在跑，等它结束…")
                 _time.sleep(10)
@@ -1257,13 +1344,18 @@ def _run_sep_worker(mode: str, source: Path, out_dir: Path, model: str, model_di
         # 显存被宿主占满时：窗口小一点、重叠少一点，速度换质量（默认不动）
         cmd.extend(["--segment-size", "128"])
 
+    return _run_stream_worker(cmd, mode, timeout=timeout, heartbeat=heartbeat, env=os.environ)
+
+
+def _run_stream_worker(cmd: list[str], mode: str, *, timeout: float, heartbeat: float,
+                       env: Mapping[str, str]) -> dict:
     # stderr 必须并进 stdout：audio-separator 用 tqdm 往 stderr 刷进度条，
     # 我们只读 stdout 的话，64KB 管道一满子进程就卡死在 write 上——
     # 表现就是"模型明明算完了（文件都写出来了），父进程还在等"。
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         encoding="utf-8", errors="replace", bufsize=1, **_no_window(),
-        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        env={**env, "PYTHONIOENCODING": "utf-8"},
     )
     started = time.monotonic()
     stop = threading.Event()
@@ -1662,10 +1754,13 @@ def separate_with_separator(
 ) -> tuple[Path, Path]:
     """用 audio-separator 的任意两轨模型分离 → (人声, 伴奏)。"""
     root = app_root or Path(".")
-    trt_mod = _trt_fast_path("NANAMI_COVER_SEP_TRT", "sep_trt.py", model_name, root)
+    managed = _managed_trt_sep(root, model_name)
+    trt_mod = managed or _legacy_roformer(root, "sep", model_name)
     if trt_mod is not None:
         try:
             emit(type="log", text=f"分离人声/伴奏（TensorRT 加速）：{model_name}")
+            if managed:
+                return _run_trt_sep(managed, audio, out_dir, root)
             vocals, instrumental = trt_mod.separate(
                 audio,
                 out_dir,
@@ -1673,6 +1768,7 @@ def separate_with_separator(
                 app_root=root,
             )
             _free_gpu()
+            _check_stems([vocals, instrumental], "分离")
             return vocals, instrumental
         except Exception as exc:  # noqa: BLE001
             emit(type="log", text=f"分离人声/伴奏 TRT 加速失败，回退 audio-separator：{type(exc).__name__}: {exc}")
@@ -2145,6 +2241,8 @@ def _warmup(engine: str = "rvc") -> None:
 def run_request(request: dict, root: Path, pipeline: Path,
                 uvr_script: Path, rvc_script: Path) -> int:
     """跑一首歌（一次请求）。返回 0/1 只是为了给一次性模式当退出码。"""
+    global _SVC_PYTHON
+    _SVC_PYTHON = str(request.get("svc_python") or "")
     timer = StageTimer()
     heavy_lock = HeavyLock(Path(".heavy.lock"), timeout=1.0)   # 占位，真正的锁在下完载后拿
     try:

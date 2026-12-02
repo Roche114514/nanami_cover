@@ -54,6 +54,9 @@ def dereverb(
     out_dir: Path,
     log: Callable[[str], None] | None = None,
     app_root: Path = Path("."),
+    *,
+    model_onnx: Path | None = None,
+    **backend: Any,
 ) -> Path:
     """使用 TensorRT/ONNX 对人声去混响，返回生成 wav 路径。失败抛异常由调用方回退。"""
     import torch
@@ -61,7 +64,7 @@ def dereverb(
     rt = _roformer()
     d = rt.load_duality()
     say = log or (lambda text: None)
-    onnx_path, _ = assets(app_root)
+    onnx_path = model_onnx if model_onnx is not None else assets(app_root)[0]
 
     def step_fn(session: Any, stft_repr: Any, hann_win: Any, out_buf: Any,
                 use_cuda_io: bool, mod_d: Any, device: Any, chunk: int) -> Any:
@@ -90,6 +93,7 @@ def dereverb(
         step_fn=step_fn,
         stage_label="去混响",
         log=say,
+        **backend,
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)

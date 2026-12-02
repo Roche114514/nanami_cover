@@ -55,6 +55,9 @@ def separate(
     out_dir: Path,
     log: Callable[[str], None] | None = None,
     app_root: Path = Path("."),
+    *,
+    model_assets: tuple[Path, Path] | None = None,
+    **backend: Any,
 ) -> tuple[Path, Path]:
     """使用 TensorRT/ONNX 分离人声与伴奏，返回 (vocals_path, other_path)。
 
@@ -66,11 +69,11 @@ def separate(
     rt = _roformer()
     d = rt.load_duality()
     say = log or (lambda text: None)
-    onnx_path, meta_path, _ = assets(app_root)
+    onnx_path, meta_path = model_assets if model_assets is not None else assets(app_root)[:2]
 
-    meta = np.load(meta_path)
-    freq_np = meta["freq_indices"]
-    bands_np = meta["num_bands_per_freq"]
+    with np.load(meta_path, allow_pickle=False) as meta:
+        freq_np = meta["freq_indices"]
+        bands_np = meta["num_bands_per_freq"]
     n_mel_bins = int(freq_np.shape[0])
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -116,6 +119,7 @@ def separate(
         stage_label="人声分离",
         max_peak=MAX_PEAK,
         log=say,
+        **backend,
     )
 
     vocals = rt.norm_peak(vocals_raw, MAX_PEAK)

@@ -45,7 +45,7 @@ def run_hamming_roformer(
     *,
     app_root: Path,
     onnx_path: Path,
-    cache_dir: str,
+    cache_dir: str | Path,
     hop: int,
     frames: int,
     out_shape: tuple[int, ...],
@@ -53,6 +53,15 @@ def run_hamming_roformer(
     stage_label: str,
     max_peak: float | None = None,
     log: Callable[[str], None] | None = None,
+    step: int | None = None,
+    backend_dir: Path | None = None,
+    trt_libs: Path | None = None,
+    max_workspace_bytes: int = 2 << 30,
+    builder_opt_level: int = 1,
+    require_trt: bool = False,
+    session: Any = None,
+    provider: str | None = None,
+    use_cuda_io: bool | None = None,
 ) -> tuple[Any, Any, int, int]:
     """按 MDXC Hamming overlap-add 分块跑 TensorRT Roformer 模型。
 
@@ -65,6 +74,9 @@ def run_hamming_roformer(
     d = load_duality()
     say = log or (lambda text: None)
     chunk = (frames - 1) * hop
+    step = STEP if step is None else step
+    if not 0 < step <= chunk:
+        raise ValueError("Roformer 分块步长必须大于零且不超过块长")
 
     audio, rate = d.read_wav(source)
     if rate != SAMPLE_RATE:
@@ -77,15 +89,17 @@ def run_hamming_roformer(
     if padded_total > total:
         stereo = np.pad(stereo, ((0, 0), (0, padded_total - total)))
 
-    session, provider, use_cuda_io = d.open_trt_session(
-        onnx_path,
-        d.ort_libs_dir(app_root),
-        app_root,
-        cache_dir=onnx_path.parent / cache_dir,
-        disable_ort_opt=True,
-        builder_opt_level=1,
-        timing_cache=True,
-    )
+    if session is None:
+        session, provider, use_cuda_io = d.open_trt_session(
+            onnx_path, backend_dir or d.ort_libs_dir(app_root), app_root,
+            cache_dir=onnx_path.parent / cache_dir, disable_ort_opt=True,
+            builder_opt_level=builder_opt_level, timing_cache=True,
+            trt_libs=trt_libs, max_workspace_bytes=max_workspace_bytes, require_trt=require_trt,
+        )
+    elif provider is None:
+        provider = session.get_providers()[0]
+    if require_trt and provider != "TensorrtExecutionProvider":
+        raise RuntimeError(f"无法启用 TensorrtExecutionProvider（当前 {provider}）")
     say(f"{stage_label}（TRT）：{provider}" + ("（IOBinding）" if use_cuda_io else ""))
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -96,7 +110,7 @@ def run_hamming_roformer(
     counter = torch.zeros_like(mix_t)
     out_buf = torch.empty(out_shape, dtype=torch.float32, device=device) if use_cuda_io else None
 
-    starts = list(range(0, padded_total, STEP))
+    starts = range(0, padded_total, step)
     for index, start in enumerate(starts):
         pos = padded_total - chunk if start + chunk > padded_total else start
         part = mix_t[:, pos : pos + chunk]
@@ -126,6 +140,8 @@ def run_hamming_roformer(
     out = (result / counter.clamp(min=1e-10))[:, :total].cpu().numpy()
     if channels == 1:
         out = out.mean(axis=0, keepdims=True)
+    if not np.isfinite(out).all():
+        raise RuntimeError("TensorRT 推理输出含非有限值")
     return out, mix_orig, channels, rate
 
 

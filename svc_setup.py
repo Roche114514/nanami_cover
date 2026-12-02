@@ -640,7 +640,8 @@ def inspect_setup(
     }
 
 
-def _safe_extract_zip(zip_path: Path, staging_dir: Path, transfer: Any) -> int:
+def _safe_extract_zip(zip_path: Path, staging_dir: Path, transfer: Any, *,
+                      label: str = "SVC 运行环境", percent_from: float = 0.0, percent_to: float = 100.0) -> int:
     if staging_dir.exists():
         shutil.rmtree(staging_dir, ignore_errors=True)
     staging_dir.mkdir(parents=True, exist_ok=True)
@@ -648,11 +649,21 @@ def _safe_extract_zip(zip_path: Path, staging_dir: Path, transfer: Any) -> int:
     total_written = 0
     with zipfile.ZipFile(zip_path, "r") as zf:
         members = zf.infolist()
-        total_members = max(1, len(members))
+        total_members = len(members)
+        total_bytes = max(1, sum(info.file_size for info in members))
         last_report = 0.0
+
+        def report(index: int, *, force: bool = False) -> None:
+            nonlocal last_report
+            now = time.monotonic()
+            if force or now - last_report >= 0.35:
+                fraction = min(1.0, total_written / total_bytes)
+                pct = percent_from + fraction * (percent_to - percent_from)
+                transfer.set_status(f"正在解压 {label}（{fraction:.0%}，{index}/{total_members} 文件）…", percent=pct)
+                last_report = now
+
         for index, info in enumerate(members, start=1):
-            if index % 100 == 0:
-                transfer.check()
+            transfer.check()
             target = (staging_dir / info.filename).resolve()
             if not target.is_relative_to(staging_resolved):
                 raise ValueError(f"压缩包包含非法路径：{info.filename}")
@@ -661,13 +672,12 @@ def _safe_extract_zip(zip_path: Path, staging_dir: Path, transfer: Any) -> int:
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(info, "r") as src, target.open("wb") as dst:
-                    shutil.copyfileobj(src, dst, length=256 * 1024)
-                total_written += info.file_size
-            now = time.monotonic()
-            if index == total_members or now - last_report >= 0.35:
-                pct = index * 100.0 / total_members
-                transfer.set_status(f"正在解压 SVC 运行环境（{pct:.0f}%，{index}/{total_members} 文件）…", percent=pct)
-                last_report = now
+                    while block := src.read(1024 * 1024):
+                        transfer.check()
+                        dst.write(block)
+                        total_written += len(block)
+                        report(index)
+            report(index, force=index == total_members)
     return total_written
 
 

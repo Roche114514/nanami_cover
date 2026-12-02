@@ -12,7 +12,7 @@ from pathlib import Path
 
 _STEMS = ("vocals", "instrumental", "backing", "dereverb")
 _MAX_ENTRIES = 20
-_CACHE_KEY = re.compile(r"[0-9a-f]{64}")
+_CACHE_KEY = r"[0-9a-f]{64}"
 
 
 def cache_key(source: Path, settings: dict) -> str:
@@ -47,7 +47,7 @@ class StemCache:
         self.root = work_dir / "_stem_cache"
 
     def _entry(self, key: str) -> Path:
-        if not _CACHE_KEY.fullmatch(key):
+        if not re.fullmatch(_CACHE_KEY, key):
             raise ValueError("无效的干声缓存键")
         return self.root / key
 
@@ -96,7 +96,7 @@ class StemCache:
             if entry.exists():
                 self._remove(entry)
             os.rename(ready, entry)
-        entries = [path for path in self.root.iterdir() if _CACHE_KEY.fullmatch(path.name) and path.is_dir()]
+        entries = [path for path in self.root.iterdir() if re.fullmatch(_CACHE_KEY, path.name) and path.is_dir()]
         entries.sort(key=self._last_used, reverse=True)
         for old in entries[_MAX_ENTRIES:]:
             self._remove(old)

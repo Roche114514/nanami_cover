@@ -43,25 +43,22 @@ _UA = (
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
 
-_LRC_TIME_RE = re.compile(r"\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]")
-_LRC_OFFSET_RE = re.compile(r"\[offset:\s*([+-]?\d+)\s*\]", re.I)
-_LRC_CREDIT_RE = re.compile(
-    r"^(?:作词|作曲|编曲|词|曲|混音|制作人|演唱|歌手|统筹|监制|和声|录音|母带|出品|发行|纯音乐|LRC|Lyric(?:ist)?|Composer|Arranger)\s*[:：]",
-    re.I,
+_LRC_TIME_RE = r"\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]"
+_LRC_OFFSET_RE = r"\[offset:\s*([+-]?\d+)\s*\]"
+_LRC_CREDIT_RE = (
+    r"^(?:作词|作曲|编曲|词|曲|混音|制作人|演唱|歌手|统筹|监制|和声|录音|母带|出品|发行|纯音乐|LRC|Lyric(?:ist)?|Composer|Arranger)\s*[:：]"
 )
-_SRT_TIME_RE = re.compile(
+_SRT_TIME_RE = (
     r"(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[,.](\d{1,3})\s*-->\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[,.](\d{1,3})"
 )
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
-_NOISE_TAG_RE = re.compile(
+_HTML_TAG_RE = r"<[^>]+>"
+_NOISE_TAG_RE = (
     r"(?:【[^】]*】|\[[^\]]*\]|（(?:[^）]*(?:MV|PV|官方|高音质|无损|完整版|翻唱|Cover|Live|Hi-Res|FLAC|字幕|歌词|4K|60FPS|1080P)[^）]*)）"
-    r"|\((?:[^)]*(?:MV|PV|Official|官方|高音质|无损|完整版|翻唱|Cover|Live|Hi-Res|FLAC|字幕|歌词|4K|60FPS|1080P)[^)]*)\))",
-    re.I,
+    r"|\((?:[^)]*(?:MV|PV|Official|官方|高音质|无损|完整版|翻唱|Cover|Live|Hi-Res|FLAC|字幕|歌词|4K|60FPS|1080P)[^)]*)\))"
 )
-_NOISE_WORD_RE = re.compile(
+_NOISE_WORD_RE = (
     r"\b(?:official\s*(?:mv|pv|video|audio)|mv|pv|cover|live|hi-res|flac|4k|60fps|1080p)\b"
-    r"|(?:完整版|高音质|无损|官方版|双语字幕|中日字幕|中文字幕|歌词版)",
-    re.I,
+    r"|(?:完整版|高音质|无损|官方版|双语字幕|中日字幕|中文字幕|歌词版)"
 )
 
 
@@ -180,17 +177,17 @@ def _parse_lrc_entries(raw_text: str) -> tuple[list[tuple[int, str]], float]:
         line = raw_line.strip()
         if not line:
             continue
-        off_m = _LRC_OFFSET_RE.search(line)
+        off_m = re.search(_LRC_OFFSET_RE, line, re.I)
         if off_m:
             try:
                 offset_s = int(off_m.group(1)) / 1000.0
             except ValueError:
                 pass
-        matches = list(_LRC_TIME_RE.finditer(line))
+        matches = list(re.finditer(_LRC_TIME_RE, line))
         if not matches:
             continue
-        lyric_body = _LRC_TIME_RE.sub("", line).strip()
-        if not lyric_body or _LRC_CREDIT_RE.match(lyric_body):
+        lyric_body = re.sub(_LRC_TIME_RE, "", line).strip()
+        if not lyric_body or re.match(_LRC_CREDIT_RE, lyric_body, re.I):
             continue
         for match in matches:
             minutes = int(match.group(1))
@@ -267,7 +264,7 @@ def parse_srt(text: str) -> list[LyricLine]:
         time_idx = -1
         tm = None
         for i, row in enumerate(raw_rows):
-            tm = _SRT_TIME_RE.search(row)
+            tm = re.search(_SRT_TIME_RE, row)
             if tm:
                 time_idx = i
                 break
@@ -277,7 +274,7 @@ def parse_srt(text: str) -> list[LyricLine]:
         end = _srt_seconds(tm.group(5), tm.group(6), tm.group(7), tm.group(8))
         cue_rows = []
         for row in raw_rows[time_idx + 1:]:
-            cleaned = _html.unescape(_HTML_TAG_RE.sub("", row)).strip()
+            cleaned = _html.unescape(re.sub(_HTML_TAG_RE, "", row)).strip()
             if cleaned:
                 cue_rows.append(cleaned)
         if not cue_rows:
@@ -295,8 +292,8 @@ def _clean_title_piece(raw: str) -> str:
     text = str(raw or "").strip()
     if not text:
         return ""
-    text = _NOISE_TAG_RE.sub(" ", text)
-    text = _NOISE_WORD_RE.sub(" ", text)
+    text = re.sub(_NOISE_TAG_RE, " ", text, flags=re.I)
+    text = re.sub(_NOISE_WORD_RE, " ", text, flags=re.I)
     text = re.sub(r"[《》「」\"“”]", " ", text)
     text = re.sub(r"\s+", " ", text).strip(" -_—|·")
     return text.strip()

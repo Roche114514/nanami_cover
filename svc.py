@@ -899,11 +899,14 @@ def _probe_gpu():
     if not smi:
         return {"ok": False, "name": "", "vram_mb": 0, "detail": "未检测到 NVIDIA 显卡驱动（nvidia-smi）"}
     try:
-        done = subprocess.run(
-            [smi, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, errors="replace", timeout=3, **_windows_flags(),
-        )
-        if done.returncode != 0 or not done.stdout.strip():
+        for columns in ("name,memory.total,compute_cap,driver_version", "name,memory.total,compute_cap", "name,memory.total"):
+            done = subprocess.run(
+                [smi, f"--query-gpu={columns}", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, errors="replace", timeout=3, **_windows_flags(),
+            )
+            if done.returncode == 0 and done.stdout.strip():
+                break
+        else:
             return {"ok": False, "name": "", "vram_mb": 0, "detail": "未检测到可用 NVIDIA GPU"}
         first = done.stdout.strip().splitlines()[0]
         parts = [p.strip() for p in first.split(",")]
@@ -911,7 +914,16 @@ def _probe_gpu():
         vram_mb = int(float(parts[1])) if len(parts) > 1 and parts[1].replace(".", "", 1).isdigit() else 0
         vram_gb = vram_mb / 1024 if vram_mb else 0.0
         detail = f"{name}（{vram_gb:.1f} GB 显存）" if vram_mb else name
-        return {"ok": True, "name": name, "vram_mb": vram_mb, "detail": detail}
+        result = {"ok": True, "name": name, "vram_mb": vram_mb, "detail": detail}
+        if len(parts) > 2:
+            major, _, minor = parts[2].partition(".")
+            if major.isdecimal() and minor.isdecimal():
+                result.update(major=int(major), minor=int(minor))
+        if len(parts) > 3 and parts[3]:
+            driver_version = parts[3]
+            driver = re.match(r"(\d+)", driver_version)
+            result.update(driver_version=driver_version, driver_major=int(driver[1]) if driver else 0)
+        return result
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         return {"ok": False, "name": "", "vram_mb": 0, "detail": f"显卡探测失败（{exc}）"}
 

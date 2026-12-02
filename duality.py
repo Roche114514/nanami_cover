@@ -34,7 +34,7 @@ HOP = 441
 CHUNK = (FRAMES - 1) * HOP     # 485100 样点 ≈ 11.0 秒
 OVERLAP = 0.25
 PROVIDERS = ("CUDAExecutionProvider", "CPUExecutionProvider")
-_TRT_DLL_HANDLES: list[Any] = []
+_TRT_DLL_HANDLES: dict[str, Any] = {}
 
 
 def ort_libs_dir(app_root: Path) -> Path:
@@ -51,17 +51,17 @@ def _trt_libs_dir(app_root: Path) -> Path:
     return Path(app_root) / "data" / "models" / "nanami_cover" / "trt-libs"
 
 
-def _attach_trt_libs(app_root: Path) -> bool:
-    trt_dir = _trt_libs_dir(app_root)
+def _attach_trt_libs(app_root: Path, trt_dir: Path | None = None) -> bool:
+    trt_dir = Path(trt_dir) if trt_dir is not None else _trt_libs_dir(app_root)
     if not (trt_dir / "nvinfer_10.dll").is_file():
         return False
     path_str = str(trt_dir)
     cur = os.environ.get("PATH", "")
-    if path_str.lower() not in cur.lower():
+    if path_str.lower() not in cur.lower().split(os.pathsep):
         os.environ["PATH"] = path_str + os.pathsep + cur
-    if hasattr(os, "add_dll_directory"):
+    if hasattr(os, "add_dll_directory") and path_str not in _TRT_DLL_HANDLES:
         try:
-            _TRT_DLL_HANDLES.append(os.add_dll_directory(path_str))
+            _TRT_DLL_HANDLES[path_str] = os.add_dll_directory(path_str)
         except OSError:
             pass
     return True
@@ -109,16 +109,22 @@ def open_trt_session(
     builder_opt_level: int | None = None,
     timing_cache: bool = False,
     max_workspace_bytes: int = 2 << 30,
+    trt_libs: Path | None = None,
+    require_trt: bool = False,
+    allow_cuda_fallback: bool = True,
+    fp16: bool | None = None,
+    cuda_only: bool = False,
 ) -> tuple[Any, str, bool]:
     """创建带 TensorRT 缓存与 CUDA 回退的 ONNX Runtime 会话。"""
     import torch
 
     if str(ort_dir) not in sys.path:
         sys.path.insert(0, str(ort_dir))
-    trt_ready = (
-        os.environ.get("NANAMI_COVER_TRT", "1").strip().lower() not in ("0", "false", "no", "off")
-        and _attach_trt_libs(app_root)
-    )
+    trt_ready = not cuda_only and (
+        require_trt or os.environ.get("NANAMI_COVER_TRT", "1").strip().lower() not in ("0", "false", "no", "off")
+    ) and _attach_trt_libs(app_root, trt_libs)
+    if require_trt and not trt_ready:
+        raise RuntimeError("TensorRT 运行库缺少 nvinfer_10.dll")
     import onnxruntime as ort
 
     opts = ort.SessionOptions()
@@ -127,11 +133,22 @@ def open_trt_session(
         if disable_ort_opt
         else ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     )
-    providers: list[Any] = list(PROVIDERS)
+    cuda_provider = ("CUDAExecutionProvider", {
+        "arena_extend_strategy": "kSameAsRequested",
+        "cudnn_conv_algo_search": "HEURISTIC",
+    })
+    base_providers = [
+        cuda_provider if item == "CUDAExecutionProvider" else item
+        for item in PROVIDERS
+    ]
+    providers: list[Any] = list(base_providers if allow_cuda_fallback or cuda_only else ("CPUExecutionProvider",))
+    if require_trt:
+        providers = []
     if trt_ready:
         trt_cache = cache_dir or (onnx_path.parent / "trt_cache")
         trt_cache.mkdir(parents=True, exist_ok=True)
-        fp16 = os.environ.get("NANAMI_COVER_TRT_FP16", "1").strip().lower() not in ("0", "false", "no", "off")
+        if fp16 is None:
+            fp16 = os.environ.get("NANAMI_COVER_TRT_FP16", "1").strip().lower() not in ("0", "false", "no", "off")
         trt_opts: dict[str, Any] = {
             "trt_fp16_enable": fp16,
             "trt_engine_cache_enable": True,
@@ -143,9 +160,24 @@ def open_trt_session(
             trt_opts["trt_timing_cache_path"] = str(trt_cache)
         if builder_opt_level is not None:
             trt_opts["trt_builder_optimization_level"] = builder_opt_level
-        providers = [("TensorrtExecutionProvider", trt_opts), *PROVIDERS]
-    session = ort.InferenceSession(str(onnx_path), sess_options=opts, providers=providers)
+        providers = [("TensorrtExecutionProvider", trt_opts), *base_providers]
+    # Disable ORT's constructor retry as well as its inference-time fallback.
+    if require_trt or cuda_only:
+        # ORT initializes the fallback flag in its constructor. A subclass
+        # keeps the retry disabled when the provider initialization fails.
+        class StrictSession(ort.InferenceSession):
+            def __setattr__(self, name, value):
+                super().__setattr__(name, False if name == "_enable_fallback" else value)
+
+        session = StrictSession(str(onnx_path), sess_options=opts, providers=providers)
+        session.disable_fallback()
+    else:
+        session = ort.InferenceSession(str(onnx_path), sess_options=opts, providers=providers)
     provider = session.get_providers()[0]
+    if require_trt and provider != "TensorrtExecutionProvider":
+        raise RuntimeError(f"无法启用 TensorrtExecutionProvider（当前 {provider}）")
+    if cuda_only and provider != "CUDAExecutionProvider":
+        raise RuntimeError(f"无法启用 CUDAExecutionProvider（当前 {provider}）")
     use_cuda_io = provider in ("TensorrtExecutionProvider", "CUDAExecutionProvider") and torch.cuda.is_available()
     return session, provider, use_cuda_io
 

@@ -1,6 +1,6 @@
 # 七海千秋 · 唱歌（nanami_cover）
 
-**v0.9.4 · 一键 SVC 翻唱与实时歌词**
+**v0.9.5 · 一键 SVC 翻唱、TensorRT 加速与实时歌词**
 
 适用于 2.6.0 及以上版本的 [Shinsekai（新世界）](https://github.com/RachelForster/Shinsekai)。
 
@@ -69,6 +69,14 @@
 | 下载中断 | 在「模型下载队列」点击「继续下载」或「重试」，下载器会尽量复用已有断点。 |
 | 成品混入其他人的声音 | 尝试更干净的参考干声。如果原曲伴唱明显，可在「纯净干音与分离」检查和声模型和处理方式。 |
 
+## 可选 TensorRT 加速
+
+在 Windows x64 上配置好 SVC 环境后，可在「唱歌与 SVC 设置」的 **TensorRT GPU 加速**卡片中一键安装。插件从 ModelScope 的 `Roche233/trt_accel` 下载并校验运行库和 ONNX 文件，再按显卡显存构建人声/伴奏分离与去混响引擎。卡片也提供停用、启用和重建引擎操作。
+
+RTX 30/40 系列（Ampere / Ada）可一键安装。RTX 50 系列（Blackwell，`sm_120+`）默认使用 PyTorch。配置 CUDA 12.8 或更新的 CUDA 12 SVC 环境及 NVIDIA R570+ 驱动后，可在设置中点击「检查适配状态」。当 CUDA 12.8 运行库可下载时，点击「尝试 50 系实验加速」即可安装并构建引擎。50 系真机仍待验证。
+
+实验引擎构建或校验失败时会继续使用 PyTorch。TensorRT 推理失败时会尝试 ONNX CUDA，若仍无法运行，则自动回退到 audio-separator 的 PyTorch 路径。反馈测试结果时请附上对应组件目录中的 `build.log`，以及构建成功后生成的 `ready.json`，其中记录了显卡、驱动、运行库版本、构建耗时与引擎大小。
+
 ## 素材与许可
 
 请使用你有权处理的音源、参考干声和换声模型，并遵守各第三方组件与模型的许可。[免责声明](DISCLAIMER.md)
@@ -77,8 +85,9 @@
 
 - **硬件**：翻唱流水线建议 NVIDIA GPU（实测 8 GB 显存可运行）；常驻推理进程会占用约 1~3 GB 显存，宿主退出时会被回收。无 GPU 时速度会明显变慢。
 - **下载体积**：分离/去混响/换声模型与运行环境合计数 GB（含 torch），由「一键配置 SVC 环境」按需下载到流水线安装目录与 HuggingFace 缓存，不进入插件仓库。插件本体依赖只有 `pygame`。
+- **可选 TensorRT 加速包**会显示预计下载量。运行库、ONNX 模型和本机构建的引擎保存在流水线安装目录的 `data/models/nanami_cover/trt/`。 [ModelScope · Roche233/trt_accel](https://modelscope.cn/models/Roche233/trt_accel)
 - **网络访问**：默认通过 B 站公开接口搜索并取流（不需要登录 Cookie）；模型从 HuggingFace 等源下载；开启「实时显示歌词」时按需访问网易云音乐、酷狗音乐、LRCLIB 公开歌词接口（无需登录，可在设置中关闭），优先读取本地同名 `.lrc`/`.srt`/`.vtt` 歌词文件。
 - **外部命令**：以子进程调用 ffmpeg、yt-dlp、audio-separator、rvc-python 及插件自带的推理 worker；在 Windows 上会用 PowerShell 查询并清理**本插件自己遗留的**推理进程（命令行含 `nanami_cover` 的），不触碰宿主进程。
-- **注意力封装**：`svc_worker.py` 在推理 worker 子进程（不是宿主进程）内通过普通 Python 函数封装优化 Seed-VC 非因果全上下文场景的 SDPA 注意力掩码（不使用 `exec`/`compile`），API 变化时会报错并回退，不影响宿主。
+- **注意力封装**：`svc_worker.py` 在推理 worker 子进程内通过普通 Python 函数优化 Seed-VC 非因果全上下文场景的 SDPA 注意力掩码。API 变化时回退到原版注意力。
 - **鉴权 token**：插件不读取也不保存宿主的鉴权 token。
 - **运行时文件**：设置与缓存写入宿主数据目录 `data/nanami_cover/`；歌词缓存写入成品同目录的 `.lyrics.json`；`web/queue.json`、`web/downloads.json`、`web/runtime.json` 是供页面（iframe）轮询的运行时快照，已被 `.gitignore` 忽略。

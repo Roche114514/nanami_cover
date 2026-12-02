@@ -670,7 +670,7 @@ def start_custom(
 ) -> bool:
     """Download custom multi-file assets (e.g. SVC runtime zip or weights) via the shared queue."""
     name = str(task_id or "").strip()
-    if not name or not assets:
+    if not name or (not assets and post_process is None):
         return False
     with _LOCK:
         if _TASKS.get(name) is not None and _TASKS[name].running:
@@ -721,7 +721,7 @@ class _Probe:
     validator: str
 
 
-_CONTENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)", re.IGNORECASE)
+_CONTENT_RANGE = r"bytes (\d+)-(\d+)/(\d+)"
 
 
 def _validate_response(response: requests.Response) -> None:
@@ -773,7 +773,7 @@ def _probe(response: requests.Response, url: str, filename: str) -> _Probe:
     supports_range = response.status_code == 206
     total = int(response.headers.get("Content-Length") or 0)
     if supports_range:
-        match = _CONTENT_RANGE.fullmatch(response.headers.get("Content-Range", ""))
+        match = re.fullmatch(_CONTENT_RANGE, response.headers.get("Content-Range", ""), re.I)
         if match is None or match.group(1, 2) != ("0", "0"):
             raise ValueError("服务器返回了错误的探测范围")
         total = int(match[3])
@@ -1227,15 +1227,15 @@ def _worker(transfer: _Transfer, previous: _Transfer | None, python: str, script
         transfer.finished.set()
 
 
-_PERCENT_RE = re.compile(r"(\d{1,3})%\|")
-_SIZE_RE = re.compile(r"([\d.]+)\s*([KMGT]?i?B?)/\s*([\d.]+)\s*([KMGT]?i?B?)", re.IGNORECASE)
-_RATE_RE = re.compile(r"([\d.]+)\s*([KMGT]?i?B?)/s", re.IGNORECASE)
+_PERCENT_RE = r"(\d{1,3})%\|"
+_SIZE_RE = r"([\d.]+)\s*([KMGT]?i?B?)/\s*([\d.]+)\s*([KMGT]?i?B?)"
+_RATE_RE = r"([\d.]+)\s*([KMGT]?i?B?)/s"
 
 
 def parse_progress(line: str) -> dict[str, Any] | None:
     """Read legacy tqdm output from the unresolved-model fallback."""
-    percent = _PERCENT_RE.search(line)
-    size = _SIZE_RE.search(line)
+    percent = re.search(_PERCENT_RE, line)
+    size = re.search(_SIZE_RE, line, re.I)
     if percent is None and (size is None or not (size[2] or size[4])):
         return None
     result: dict[str, Any] = {}
@@ -1248,7 +1248,7 @@ def parse_progress(line: str) -> dict[str, Any] | None:
                 result[key] = int(float(amount) * units[unit.upper().rstrip("IB")])
             except ValueError:
                 return None
-    rate = _RATE_RE.search(line)
+    rate = re.search(_RATE_RE, line, re.I)
     if rate:
         result["rate"] = f"{rate[1]} {rate[2]}/s"
     return result

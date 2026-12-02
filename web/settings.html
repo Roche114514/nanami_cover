@@ -533,6 +533,7 @@ const PAGE = "cover_settings";
 const SLIDER_KEYS = new Set(["svc_steps", "svc_cfg_rate", "vocal_gain", "rvc_index_rate", "player_volume"]);
 const MODEL_SELECT_KEYS = new Set(["separator_model", "karaoke_model", "dereverb_model"]);
 const DOWNLOADS_URL = "./downloads.json";
+const TRT_TASK = "setup:tensorrt";
 const TAB_GROUPS = {
   all: null,
   engine: new Set(["models", "engine", "model"]),
@@ -550,6 +551,10 @@ const ACTION_LABEL = {
   probe_svc: "自检 SVC 环境",
   svc_setup_status: "检查一键配置状态",
   setup_svc_env: "一键配置 SVC 环境",
+  trt_status: "检查 TensorRT 状态",
+  setup_trt: "一键配置 TensorRT",
+  disable_trt: "停用 TensorRT",
+  enable_trt: "启用 TensorRT",
   build_svc_ref: "一键合成参考干声",
 };
 
@@ -570,6 +575,7 @@ const state = {
   activeTab: "all",
   probe: null,
   setup: null,
+  trt: null,
   refSources: [],
   refSourceDir: "",
   customRefName: "",
@@ -608,14 +614,17 @@ function rememberPage(page) {
 }
 
 function updateProbe(result, values) {
-  if (!result?.svc && !result?.setup) return false;
-  state.probe = result.svc || null;
-  state.setup = result.setup || null;
+  if (!result?.svc && !result?.setup && !result?.trt) return false;
+  if (result.svc || result.setup) {
+    state.probe = result.svc || null;
+    state.setup = result.setup || null;
+  }
+  if (result.trt) state.trt = result.trt;
   state.probeRefresh = false;
   if (Array.isArray(result.ref_sources)) state.refSources = result.ref_sources;
   const key = probeKey(values);
   if (state.snapshot.page && key === probeKey(state.snapshot.page.values)) {
-    state.snapshot.status = { key, probe: state.probe, setup: state.setup, refSources: state.refSources };
+    state.snapshot.status = { key, probe: state.probe, setup: state.setup, trt: state.trt, refSources: state.refSources };
     writeSnapshot();
   }
   return true;
@@ -629,6 +638,7 @@ function restoreSnapshot() {
     if (snapshot.status?.key === probeKey(snapshot.page.values)) {
       state.probe = snapshot.status.probe;
       state.setup = snapshot.status.setup;
+      state.trt = snapshot.status.trt || null;
       state.refSources = snapshot.status.refSources || [];
     }
     applyPage(snapshot.page, { resetDraft: true, cached: true });
@@ -937,11 +947,65 @@ function buildStatusPills(text) {
   return wrap;
 }
 
+function buildTrtBanner(trt) {
+  const banner = document.createElement("div");
+  banner.className = "setup-banner" + (trt.enabled ? " ready" : "");
+  const main = document.createElement("div");
+  main.className = "sb-main";
+  const title = document.createElement("div");
+  title.className = "sb-title";
+  title.textContent = (trt.experimental || trt.experimental_available) ? "TensorRT GPU 加速（50 系实验性）" : "TensorRT GPU 加速";
+  const desc = document.createElement("div");
+  desc.className = "sb-desc";
+  const gpu = trt.gpu || {};
+  const hardware = [gpu.name, trt.profile_label, trt.sm ? "sm_" + trt.sm : "",
+    gpu.vram_mb ? (gpu.vram_mb / 1024).toFixed(1) + " GB 显存" : ""].filter(Boolean).join(" | ");
+  const tier = trt.supported && trt.workspace_mb
+    ? "引擎工作区 " + trt.workspace_mb + " MiB | 构建等级 " + trt.builder_opt_level
+    : "";
+  const labels = { sep: "人声/伴奏分离", dereverb: "去混响" };
+  const blocked = new Set(trt.blacklisted || []);
+  const ready = (trt.ready_components || []).filter(name => !blocked.has(name));
+  const components = ready.length ? "已构建 " + ready.map(name => labels[name] || name).join("、") : "";
+  const size = trt.estimated_download_bytes && !trt.running
+    ? "预计下载 " + fmtBytes(trt.estimated_download_bytes) : "";
+  desc.textContent = [hardware, tier, components, trt.detail, size].filter(Boolean).join(" ｜ ");
+  main.append(title, desc);
+
+  const actions = document.createElement("div");
+  actions.className = "sb-actions";
+  function addButton(action, label, style, payload) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "btn " + style;
+    button.textContent = label;
+    button.addEventListener("click", () => runAction(action, button, payload));
+    actions.append(button);
+  }
+  if (trt.can_enable) {
+    if (trt.disabled && ready.length) addButton("enable_trt", "启用", "primary");
+    if (trt.enabled) addButton("disable_trt", "停用", "soft");
+    if (ready.length || blocked.size) {
+      addButton("setup_trt", "重建引擎", "soft", { rebuild: true, experimental: Boolean(trt.experimental) });
+    } else {
+      addButton("setup_trt", "一键安装", "primary");
+    }
+  } else if (trt.can_try_experimental) {
+    addButton("setup_trt", "尝试 50 系实验加速", "primary", { experimental: true });
+    addButton("trt_status", "检查适配状态", "soft", { force: true });
+  } else if (!trt.running && trt.profile === "blackwell") {
+    addButton("trt_status", "检查适配状态", "soft", { force: true });
+  }
+  banner.append(main, actions);
+  return banner;
+}
+
 function buildProbePanel() {
   const box = document.createElement("div");
   box.id = "svc-probe-panel";
   const setup = state.setup;
   const svc = state.probe || (setup && setup.probe);
+  if (state.trt) box.append(buildTrtBanner(state.trt));
   if (!svc && !setup) return box;
 
   if (setup) {
@@ -1308,7 +1372,7 @@ function renderDownloadTray() {
 
     const statusTag = document.createElement("span");
     const msgText = String(task.message || "");
-    const isDeploying = msgText.includes("解压") || msgText.includes("部署");
+    const isDeploying = ["解压", "部署", "构建", "引擎", "核对"].some(word => msgText.includes(word));
     if (status === "running") {
       statusTag.className = "dl-tag warn";
       if (isDeploying) {
@@ -1401,6 +1465,8 @@ function ingestDownloadsSnapshot(snap) {
   if (!snap || typeof snap !== "object") return;
   const tasks = Array.isArray(snap.tasks) ? snap.tasks : [];
   const nextRunning = new Set(tasks.filter((t) => t && t.status === "running").map((t) => t.model));
+  const trtRunning = nextRunning.has(TRT_TASK);
+  const trtEnded = (state.prevRunning.has(TRT_TASK) || state.trt?.running) && !trtRunning;
   const newlyFinished = [];
   state.prevRunning.forEach((model) => {
     if (!nextRunning.has(model)) {
@@ -1415,14 +1481,18 @@ function ingestDownloadsSnapshot(snap) {
     tasks,
   };
   renderDownloadTray();
+  if (state.trt && state.trt.running !== trtRunning) {
+    state.trt = { ...state.trt, running: trtRunning };
+    el("svc-probe-panel")?.replaceWith(buildProbePanel());
+  }
   if (newlyFinished.length) {
     const labels = newlyFinished.map((id) => {
       const found = tasks.find((t) => t && t.model === id);
       return (found && found.label) || id;
     });
     toast("已安装就绪：" + labels.join("、"), "ok");
-    syncPage().then(() => silentProbe()).catch(() => {});
   }
+  if (newlyFinished.length || trtEnded) syncPage().then(() => silentProbe()).catch(() => {});
 }
 
 function scheduleDownloadPoll(delay) {
@@ -1500,7 +1570,7 @@ async function runAction(actionId, button, extraPayload) {
   try {
     await Promise.allSettled([state.inFlight, state.probeInFlight]);
     const payload = Object.assign({}, state.draft, extraPayload || {});
-    if (["probe_svc", "svc_setup_status", "refresh_models"].includes(actionId)) payload.force = true;
+    if (["probe_svc", "svc_setup_status", "trt_status", "refresh_models"].includes(actionId)) payload.force = true;
     const result = await apiPost("/actions/" + encodeURIComponent(actionId), { values: payload });
     const hasProbe = updateProbe(result.result, payload);
     if (result.result && result.result.downloads) {
@@ -1515,7 +1585,7 @@ async function runAction(actionId, button, extraPayload) {
     const isErr = Boolean(result.result && result.result.kind === "error");
     const msg = (result.result && result.result.message) || result.message || "完成";
     toast(msg, isErr ? "bad" : "ok");
-    if (!isErr && (actionId === "download_model" || actionId === "setup_svc_env")) {
+    if (!isErr && ["download_model", "setup_svc_env", "setup_trt"].includes(actionId)) {
       scheduleDownloadPoll(250);
     }
   } catch (error) {
