@@ -290,6 +290,30 @@
   .now-sub { color: var(--muted); font-size: 12px; margin-top: 3px; word-break: break-word; }
 
   .track { height: 7px; border-radius: 999px; background: rgba(255, 255, 255, .08); overflow: hidden; margin: 12px 0 6px; }
+  .seek-track {
+    appearance: none;
+    width: 100%;
+    height: 22px;
+    margin: 8px 0 2px;
+    background: transparent;
+    cursor: pointer;
+    --seek-fill: linear-gradient(to right, var(--pink) 0%, var(--violet) var(--played, 0%),
+      rgba(255, 255, 255, .08) var(--played, 0%));
+  }
+  .seek-track:disabled { opacity: .42; cursor: default; }
+  .seek-track:focus-visible { outline: 2px solid var(--violet); outline-offset: 3px; border-radius: 8px; }
+  .seek-track::-webkit-slider-runnable-track { height: 7px; border-radius: 999px; background: var(--seek-fill); }
+  .seek-track::-moz-range-track { height: 7px; border-radius: 999px; background: var(--seek-fill); }
+  .seek-track::-webkit-slider-thumb {
+    appearance: none;
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    background: var(--pink-soft);
+    margin-top: -4px;
+  }
+  .seek-track::-moz-range-thumb { width: 15px; height: 15px; border-radius: 50%; background: var(--pink-soft); border: 0; }
+  .player-actions { display: flex; gap: 8px; }
   .track > i {
     display: block;
     height: 100%;
@@ -410,7 +434,7 @@
   <header class="bar">
     <div class="brand">
       <h1>翻唱控制台</h1>
-      <span class="ver">v0.9.0 SVC</span>
+      <span class="ver">v0.9.7 SVC</span>
     </div>
     <div class="bar-tools">
       <button id="btn-probe" class="ghost" title="检查本地 Seed-VC 环境和参考干声状态">自检 SVC</button>
@@ -429,7 +453,7 @@
       <span class="chip" id="karaoke-chip">三轨分离</span>
     </div>
     <div class="compose-top">
-      <input id="q-input" class="query-input" type="text" placeholder="输入歌名、BV号、B站/YouTube 链接，或本地音频绝对路径" autocomplete="off">
+      <input id="q-input" class="query-input" type="text" placeholder="输入歌名、BV号、B站/YouTube 链接，或本地音频绝对路径（如 F:\music\song.wav）" autocomplete="off">
       <button id="btn-submit" class="primary">开始翻唱</button>
     </div>
     <div class="compose-controls">
@@ -479,9 +503,12 @@
         <div class="now-title" id="now-title">没在放歌</div>
       </div>
       <div class="now-sub" id="now-sub">合成完成后会自动推入这里播放，也可以直接对话点歌</div>
-      <div class="track"><i id="now-fill"></i></div>
+      <input id="now-seek" class="seek-track" type="range" min="0" max="0" step="0.1" value="0" aria-label="播放进度" disabled>
       <div class="timecode"><span id="now-elapsed">0:00</span><span id="now-total">0:00</span></div>
-      <button id="skip" class="wide" disabled>切歌</button>
+      <div class="player-actions">
+        <button id="toggle-pause" class="wide" disabled>暂停</button>
+        <button id="skip" class="wide" disabled>切歌</button>
+      </div>
     </section>
 
     <section class="card">
@@ -574,6 +601,11 @@ const runtime = {
   selectedRef: "",
   refOptionsSig: "",
   playingTitle: "",
+  current: null,
+  seekDrag: null,
+  seekPending: null,
+  toggling: false,
+  progressFrame: 0,
   submitting: false,
   controller: new AbortController(),
   inFlight: null,
@@ -867,26 +899,60 @@ function engineBadgeHtml(engine, voiceLabel) {
   return parts.length ? '<div class="badges">' + parts.join("") + "</div>" : "";
 }
 
+function updateProgress() {
+  const current = runtime.current;
+  const length = Number(current?.duration) || 0;
+  const slider = el("now-seek");
+  const pending = runtime.seekPending;
+  let position = Number(current?.position) || 0;
+  if (current?.state === "playing" && current.updatedAt) {
+    position += Math.max(0, Date.now() / 1000 - Number(current.updatedAt));
+  }
+  if (pending && pending.expires > Date.now()) position = pending.position;
+  if (runtime.seekDrag) position = Number(slider.value);
+  if (length > 0) position = Math.min(length, position);
+  if (!runtime.seekDrag) slider.value = String(position);
+  slider.style.setProperty("--played", (length > 0 ? 100 * position / length : 0) + "%");
+  el("now-elapsed").textContent = clock(position);
+}
+
+function animateProgress() {
+  updateProgress();
+  runtime.progressFrame = window.requestAnimationFrame(animateProgress);
+}
+
 function renderPlayer(playback) {
   const current = playback.current;
   const waiting = playback.waiting || [];
+  if (current?.id !== runtime.current?.id) {
+    runtime.seekDrag = null;
+    runtime.seekPending = null;
+  }
+  if (runtime.seekPending && current?.updatedAt > runtime.seekPending.after
+      && Math.abs(Number(current.position) - runtime.seekPending.position) < 0.6) {
+    runtime.seekPending = null;
+  }
+  runtime.current = current;
 
   const title = el("now-title");
   const sub = el("now-sub");
-  const fill = el("now-fill");
-  const elapsed = el("now-elapsed");
+  const slider = el("now-seek");
   const total = el("now-total");
   const skip = el("skip");
+  const pause = el("toggle-pause");
   const eq = el("play-eq");
   const chip = el("play-chip");
 
   if (!current) {
     title.textContent = "没在放歌";
     sub.textContent = "合成完成后会自动推入这里播放，也可以直接对话点歌";
-    fill.style.width = "0%";
-    elapsed.textContent = "0:00";
+    slider.max = "0";
+    slider.disabled = true;
     total.textContent = "0:00";
     skip.disabled = true;
+    pause.disabled = true;
+    pause.textContent = "暂停";
+    pause.classList.remove("primary");
     eq.classList.remove("active");
     chip.textContent = "空闲";
     chip.className = "chip";
@@ -894,21 +960,22 @@ function renderPlayer(playback) {
   } else {
     const length = Number(current.duration) || 0;
     const paused = current.state === "paused";
-    let position = Number(current.position) || 0;
-    if (!paused && current.updatedAt) {
-      position += Math.max(0, Date.now() / 1000 - Number(current.updatedAt));
-    }
+    const playing = current.state === "playing";
     title.textContent = current.title || "(未命名)";
-    sub.textContent = paused ? "已暂停" : "正在播放成品翻唱";
-    fill.style.width = length > 0 ? Math.min(100, (position / length) * 100) + "%" : "0%";
-    elapsed.textContent = clock(position);
+    sub.textContent = paused ? "已暂停" : playing ? "正在播放成品翻唱" : "准备播放";
+    slider.max = String(length);
+    slider.disabled = !(playing || paused) || length <= 0;
     total.textContent = length > 0 ? clock(length) : "--:--";
     skip.disabled = false;
-    eq.classList.toggle("active", !paused);
-    chip.textContent = paused ? "已暂停" : "播放中";
-    chip.className = paused ? "chip waiting" : "chip playing";
+    pause.disabled = runtime.toggling || !(paused || playing);
+    pause.textContent = paused ? "继续" : "暂停";
+    pause.classList.toggle("primary", paused);
+    eq.classList.toggle("active", playing);
+    chip.textContent = paused ? "已暂停" : playing ? "播放中" : "准备中";
+    chip.className = playing ? "chip playing" : "chip waiting";
     runtime.playingTitle = current.title || "";
   }
+  updateProgress();
 
   el("wait-count").textContent = String(waiting.length);
   const waitList = el("wait-list");
@@ -1115,8 +1182,8 @@ async function skipSong() {
   button.textContent = "切歌中…";
   try {
     try {
-      await callAction("skip_cover", {});
-      toast("已切歌", "ok");
+      const data = await callAction("skip_cover", {});
+      toast(data.result?.message || "已切歌", data.result?.skipped === false ? "bad" : "ok");
       await refresh();
       return;
     } catch (primaryErr) {
@@ -1134,6 +1201,40 @@ async function skipSong() {
   } finally {
     button.textContent = "切歌";
     button.disabled = !runtime.playingTitle;
+  }
+}
+
+async function togglePause() {
+  if (runtime.toggling) return;
+  runtime.toggling = true;
+  const button = el("toggle-pause");
+  button.disabled = true;
+  try {
+    const data = await callAction("toggle_pause_cover", {});
+    if (data.result?.kind === "error") throw new Error(data.result.message);
+    await refresh();
+  } catch (error) {
+    toast(error.message, "bad");
+  } finally {
+    runtime.toggling = false;
+    button.disabled = !["paused", "playing"].includes(runtime.current?.state);
+  }
+}
+
+async function commitSeek() {
+  const drag = runtime.seekDrag;
+  runtime.seekDrag = null;
+  const slider = el("now-seek");
+  if (!drag || slider.disabled || drag.id !== runtime.current?.id) return;
+  const pending = { position: Number(slider.value), after: Number(runtime.current.updatedAt), expires: Date.now() + 2000 };
+  runtime.seekPending = pending;
+  try {
+    const data = await callAction("seek_cover", { position: pending.position, track_id: drag.id });
+    if (data.result?.kind === "error") throw new Error(data.result.message);
+    await refresh();
+  } catch (error) {
+    if (runtime.seekPending === pending) runtime.seekPending = null;
+    toast(error.message, "bad");
   }
 }
 
@@ -1174,6 +1275,18 @@ el("btn-refresh").addEventListener("click", () => {
   Promise.resolve(syncSettings()).then(() => runSvcProbe(true));
 });
 el("skip").addEventListener("click", skipSong);
+el("toggle-pause").addEventListener("click", togglePause);
+const seekSlider = el("now-seek");
+seekSlider.addEventListener("pointerdown", () => {
+  if (!seekSlider.disabled) runtime.seekDrag = { id: runtime.current?.id };
+});
+seekSlider.addEventListener("input", () => {
+  runtime.seekDrag ||= { id: runtime.current?.id };
+  updateProgress();
+});
+seekSlider.addEventListener("change", commitSeek);
+window.addEventListener("pointerup", () => { if (runtime.seekDrag) setTimeout(commitSeek, 0); });
+window.addEventListener("pointercancel", () => { runtime.seekDrag = null; });
 
 document.addEventListener("click", (event) => {
   const cancelBtn = event.target.closest("[data-cancel-id]");
@@ -1201,6 +1314,7 @@ async function startRequests() {
   await loadRuntime(false, signal);
   if (signal.aborted) return;
   refresh();
+  runtime.progressFrame = window.requestAnimationFrame(animateProgress);
   runtime.queueTimer = window.setInterval(refresh, POLL_MS);
   runtime.settingsTimer = window.setInterval(async () => {
     if (!document.hidden && await syncSettings()) runSvcProbe(true);
@@ -1213,6 +1327,7 @@ function stopRequests() {
   runtime.controller.abort();
   window.clearInterval(runtime.queueTimer);
   window.clearInterval(runtime.settingsTimer);
+  window.cancelAnimationFrame(runtime.progressFrame);
   window.clearTimeout(toast.timer);
 }
 

@@ -1,6 +1,6 @@
 {
   "display_name": "七海千秋 · 唱歌",
-  "desc": "在对话里点歌翻唱，支持 Seed-VC 零样本 SVC 与 RVC 双引擎、三轨分离与自动混音、内置播放器、对话框实时双语歌词与多人对话指定角色演唱。",
+  "desc": "在对话里点歌翻唱，支持 Seed-VC 与 RVC、音乐缓存管理与工程文件清理、WAV/FLAC/MP3 成品输出，以及点歌台暂停、继续和进度条拖动定位。",
   "author": "Roche114514",
   "repo": "https://github.com/Roche114514/nanami_cover",
   "social_link": "",
@@ -14,5 +14,5 @@
     "chat-tool"
   ],
   "lowest_shinsekai_version": "2.6.0",
-  "version": "0.9.5"
+  "version": "0.9.7"
 }

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -21,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -33,7 +35,7 @@ from .cover import (
 )
 from .cover import _SVC_KEYS, _conversion_engine, _looks_like_path, wants_original_pitch
 from .cache import CoverCache
-from . import downloads, svc, svc_setup, trt_setup
+from . import cache_manager, downloads, svc, svc_setup, trt_setup
 from .lyrics import (
     CALIBRATION_VERSION,
     HostLyricAdapter,
@@ -44,7 +46,7 @@ from .lyrics import (
     save_lyrics,
     sidecar_lyrics_path,
 )
-from .player import Player, PygameBackend
+from .player import Player, PygameBackend, audio_seconds
 from .queue import CoverQueue, STATE_QUEUED
 from .sep_runner import validate_overlap
 
@@ -63,7 +65,7 @@ PLUGIN_DESCRIPTION = (
 
 class NanamiCoverPlugin(PluginBase):
     plugin_id = PLUGIN_ID
-    plugin_version = "0.9.5"
+    plugin_version = "0.9.7"
     plugin_name = "七海千秋 · 唱歌"
 
     def __init__(self) -> None:
@@ -75,6 +77,11 @@ class NanamiCoverPlugin(PluginBase):
         # 播放是一条独立队列：一首放完（或被切）才出队，下一首才接上
         self._player: "Player | None" = None
         self._play_lock: threading.Lock = threading.Lock()
+        self._snapshot_lock = threading.Lock()
+        self._playback_stop = threading.Event()
+        self._ticker_started = False
+        self._consumer_lock_handle: Any = None
+        self._consumer_lock_guard = threading.Lock()
         self._titles: dict[str, str] = {}
         self._play_until: float = 0.0
         self._started_turn: str = ""
@@ -105,12 +112,10 @@ class NanamiCoverPlugin(PluginBase):
             logger.info("nanami_cover: settings.enabled=false，不接线")
             return
         self._runner = CoverRunner(lambda: self._store.get())
-        self._queue = CoverQueue(snapshot_path=code_dir / "web" / "queue.json")
+        self._queue = CoverQueue(snapshot_path=code_dir / "web" / "queue.json",
+                                 playback_path=_control_dir(state_root) / "playback.json")
         self._cache = CoverCache(state_root / "cache.json", max_entries=60)
-        self._player = _shared_player(self._write_snapshot_safe, on_tick=self._on_player_tick)
 
-        logger.info("nanami_cover: 内置播放器就绪（%s）", type(self._player).__name__)
-        self._apply_player_settings()
         _write_runtime_hint(code_dir)
         register.register_init_chat_hook(self._on_init_chat, label="nanami_cover", weight=0.3, critical=False)
         register.register_before_chat_hook(self._on_before_chat)
@@ -134,8 +139,8 @@ class NanamiCoverPlugin(PluginBase):
             logger.debug("nanami_cover: 清理旧播放失败", exc_info=True)
         self._lyrics.reset()
         self._start_playback_ticker()
-        if self._queue is not None:
-            self._queue.update("", stage="")  # 触发一次快照写入（页面第一次打开就有内容）
+        self._apply_player_settings()
+        self._write_snapshot_safe()
         self._started_turn = ""
         settings = self._store.get() if self._store else None
         if settings is None or self._runner is None:
@@ -154,6 +159,8 @@ class NanamiCoverPlugin(PluginBase):
         正常退出时 worker 自己也会因为 stdin 关掉而退出；这里只是提前一点，
         顺便停播放器。
         """
+        self._playback_stop.set()
+        self._release_consumer_lock()
         try:
             if self._runner is not None:
                 self._runner.stop()
@@ -495,6 +502,8 @@ class NanamiCoverPlugin(PluginBase):
         keys = CoverCache.keys_for(title, source)
         if settings.cache and not bypass_cache and self._cache is not None:
             hit = self._cache.lookup(keys, profile)
+            if hit is None and settings.output_format == "wav":
+                hit = self._cache.lookup(keys, profile.removesuffix("|output_format=wav"))
             if hit:
                 output = str(hit.get("output") or "")
                 logger.info("nanami_cover: 缓存命中《%s》→ %s (singer=%s)", title, output, effective_singer)
@@ -509,7 +518,7 @@ class NanamiCoverPlugin(PluginBase):
                                        title_hint=display))
                 return True, f"《{title}》唱过，直接放给你听"
 
-        def run(item_id: str) -> tuple[bool, str]:
+        def generate(item_id: str) -> tuple[bool, str]:
             self._queue.update(item_id, stage="准备")
             outcome: dict[str, object] = {}
             completed = threading.Event()
@@ -560,6 +569,21 @@ class NanamiCoverPlugin(PluginBase):
             error = getattr(job, "error", "") or "没出成品"
             return False, str(error)[:180]
 
+        def run(item_id: str) -> tuple[bool, str]:
+            marker = self._job_marker(item_id)
+            guard = marker.with_suffix(".lock")
+            try:
+                with cache_manager.file_lock(guard):
+                    cache_manager.write_json(marker, {})
+                    try:
+                        return generate(item_id)
+                    finally:
+                        marker.unlink(missing_ok=True)
+                        with self._play_lock:
+                            self._titles.pop(item_id, None)
+            finally:
+                guard.unlink(missing_ok=True)
+
         self._queue.submit(title=title, source=source, run=run, engine=engine, voice_label=voice_label)
         position = self._queue.snapshot().get("pending") or 1
         if position > 1:
@@ -606,6 +630,17 @@ class NanamiCoverPlugin(PluginBase):
             )
         )
         logger.info("nanami_cover: 已注册「点歌台」页面")
+
+        register.register_frontend_page(
+            FrontendPageContribution(
+                page_id="cover_cache",
+                title="音乐缓存",
+                entry=str(code_dir / "web" / "cache.html"),
+                kind="tools",
+                description="浏览和播放已合成的翻唱歌曲，查看占用体积并清理工程中间文件或历史缓存。",
+                order=60.5,
+            )
+        )
 
         # 「唱歌设置」也是自己写的 HTML：宿主那套 schema 页面把保存/动作按钮全塞进
         # 底部一条固定栏里，改不动。用自己的页面才能做到"保存固定在右上角、
@@ -693,6 +728,13 @@ class NanamiCoverPlugin(PluginBase):
                                          run=self._cancel_cover),
                     FrontendConfigAction(id="skip_cover", label="切歌", order=16.0,
                                          run=self._skip_cover),
+                    FrontendConfigAction(id="toggle_pause_cover", label="暂停 / 继续", run=self._toggle_pause_cover),
+                    FrontendConfigAction(id="seek_cover", label="跳转播放位置", run=self._seek_cover),
+                    FrontendConfigAction(id="list_music_cache", label="读取音乐缓存", run=self._list_music_cache),
+                    FrontendConfigAction(id="play_cached_cover", label="播放缓存歌曲", run=self._play_cached_cover),
+                    FrontendConfigAction(id="prune_cached_project", label="清理工程文件", run=self._prune_cached_project),
+                    FrontendConfigAction(id="delete_cached_song", label="删除缓存歌曲", run=self._delete_cached_song),
+                    FrontendConfigAction(id="clear_stem_cache", label="清空干声缓存", run=self._clear_stem_cache),
                 ],
             )
         )
@@ -850,6 +892,14 @@ class NanamiCoverPlugin(PluginBase):
                 "id": "delivery",
                 "title": "交付与播放",
                 "fields": [
+                    {"key": "artifact_retention", "label": "工程保留", "type": "select",
+                     "defaultValue": current.artifact_retention,
+                     "options": [{"value": "final_only", "label": "仅保留成品（默认）"},
+                                 {"value": "full_project", "label": "保留完整工程文件"}]},
+                    {"key": "output_format", "label": "成品格式", "type": "select",
+                     "defaultValue": current.output_format,
+                     "options": [{"value": "wav", "label": "WAV（默认）"}, {"value": "flac", "label": "FLAC"},
+                                 {"value": "mp3", "label": "MP3（320 kbps）"}]},
                     {"key": "deliver_audio", "label": "做完推回聊天", "type": "checkbox",
                      "defaultValue": current.deliver_audio,
                      "description": "当成她的语音发出来，不是只给个文件路径。"},
@@ -938,6 +988,8 @@ class NanamiCoverPlugin(PluginBase):
             "source": cfg.source,
             "pick_index": cfg.pick_index,
             "deliver_audio": cfg.deliver_audio,
+            "artifact_retention": cfg.artifact_retention,
+            "output_format": cfg.output_format,
             "lyrics_enabled": cfg.lyrics_enabled,
             "cache": cfg.cache,
             "player_volume": cfg.player_volume,
@@ -978,6 +1030,8 @@ class NanamiCoverPlugin(PluginBase):
             "source": str(values.get("source") or "bilibili").strip().lower(),
             "pick_index": int(_num("pick_index", 0, 0, 7)),
             "deliver_audio": _bool("deliver_audio", True),
+            "artifact_retention": cache_manager.artifact_retention(values.get("artifact_retention")),
+            "output_format": cache_manager.output_format(values.get("output_format")),
             "lyrics_enabled": _bool("lyrics_enabled", True),
             "cache": _bool("cache", True),
             "player_volume": _num_clamp(values.get("player_volume"), 0.9),
@@ -1166,8 +1220,121 @@ class NanamiCoverPlugin(PluginBase):
         return {"kind": "success" if ok else "info", "message": "已切歌" if ok else "当前没有可切换的歌曲",
                 "skipped": ok}
 
+    def _toggle_pause_cover(self, _values: Any = None) -> dict[str, Any]:
+        ok = self._dispatch_playback({"action": "toggle_pause"})
+        return {"kind": "success" if ok else "error", "message": "播放状态已更新" if ok else "当前没有可暂停的歌曲"}
+
+    def _seek_cover(self, values: Any = None) -> dict[str, Any]:
+        values = values if isinstance(values, dict) else {}
+        try:
+            position = _seek_position(values.get("position"))
+        except ValueError as exc:
+            return {"kind": "error", "message": str(exc)}
+        ok = self._dispatch_playback({"action": "seek", "position": position,
+                                      "track_id": str(values.get("track_id") or "")})
+        return {"kind": "success" if ok else "error", "message": "已跳转" if ok else "当前歌曲无法跳转"}
+
+    def _cache_lock(self):
+        return cache_manager.file_lock(_control_dir(self._state_root) / "cache-actions.lock")
+
+    def _job_marker(self, item_id: str) -> Path:
+        return _control_dir(self._state_root) / "jobs" / f"{item_id}.json"
+
+    def _cache_activity(self) -> tuple[set[str], bool]:
+        control = _control_dir(self._state_root)
+        playback = cache_manager.read_json(control / "playback.json")
+        if self._player is not None and (self._ticker_started or self._player.pending()):
+            playback = self._player_snapshot()
+        tracks = [playback.get("current"), *(playback.get("waiting") or [])]
+        paths = {str(track["path"]) for track in tracks if isinstance(track, dict) and track.get("path")}
+        for command_path in _command_paths(self._state_root):
+            command = cache_manager.read_json(command_path)
+            if command.get("action") == "play_file" and command.get("path"):
+                paths.add(str(command["path"]))
+        running = bool((self._queue and self._queue.snapshot().get("running"))
+                       or (self._runner and self._runner.busy))
+        for marker in (control / "jobs").glob("*.json"):
+            try:
+                with cache_manager.file_lock(marker.with_suffix(".lock"), timeout=0):
+                    pass  # The owning process has already exited.
+            except TimeoutError:
+                running = True
+                job_dir = cache_manager.read_json(marker).get("job_dir")
+                if job_dir:
+                    paths.add(str(job_dir))
+        return paths, running
+
+    def _run_cache_action(self, operation, values: Any = None) -> dict[str, Any]:
+        values = values if isinstance(values, dict) else {}
+        try:
+            with self._cache_lock():
+                active_dirs, running = self._cache_activity()
+                return operation(_work_dir(), values, active_dirs, running)
+        except (ValueError, OSError, RuntimeError) as exc:
+            return {"kind": "error", "message": str(exc)}
+
+    def _list_music_cache(self, values: Any = None) -> dict[str, Any]:
+        return self._run_cache_action(lambda root, _values, active, running: {
+            "scan": cache_manager.scan_music_cache(root, active), "is_job_running": running,
+        }, values)
+
+    def _play_cached_cover(self, values: Any = None) -> dict[str, Any]:
+        def play(root, options, active, running):
+            item_id = cache_manager.validate_item_id(options.get("item_id"))
+            mode = options.get("mode", "enqueue")
+            if mode not in ("now", "enqueue"):
+                raise ValueError("无效的播放方式")
+            song = next((song for song in cache_manager.scan_music_cache(root, active)["songs"]
+                         if song["id"] == item_id), None)
+            if song is None:
+                raise ValueError("歌曲缓存已不存在，请刷新列表")
+            ok = self._dispatch_playback({"action": "play_file", "mode": mode, "path": song["final_path"],
+                                          "title": song["title"], "singer": song["singer"],
+                                          "lyrics_path": song["lyrics_path"]})
+            if not ok:
+                raise ValueError("无法发送播放请求")
+            message = "已推到点歌台" if mode == "now" else "已加入播放队列"
+            return {"kind": "success", "message": message, "is_job_running": running}
+
+        return self._run_cache_action(play, values)
+
+    def _prune_cached_project(self, values: Any = None) -> dict[str, Any]:
+        def prune(root, options, active, running):
+            result = cache_manager.prune_project_files(
+                root, options.get("item_id"), all=options.get("all") is True,
+                item_ids=_item_ids(options), active_dirs=active,
+            )
+            return {**result, "kind": "success", "is_job_running": running, "message": "已清理工程文件"}
+
+        return self._run_cache_action(prune, values)
+
+    def _delete_cached_song(self, values: Any = None) -> dict[str, Any]:
+        def delete(root, options, active, running):
+            result = cache_manager.delete_songs(
+                root, _item_ids(options) or [options.get("item_id")], cover_cache=self._cache, active_dirs=active,
+            )
+            return {**result, "kind": "success", "is_job_running": running, "message": "已删除歌曲缓存"}
+
+        return self._run_cache_action(delete, values)
+
+    def _clear_stem_cache(self, values: Any = None) -> dict[str, Any]:
+        def clear(root, _options, active, running):
+            if running:
+                raise ValueError("歌曲正在合成，请在合成结束后清空干声缓存")
+            if cache_manager.is_safe_directory(root):
+                # Use the runner's lock so a new job cannot use the stems during cleanup.
+                with _runner_module().HeavyLock(root / ".heavy.lock", timeout=0):
+                    result = cache_manager.clear_stem_cache(root, active_dirs=active)
+            else:
+                result = cache_manager.clear_stem_cache(root, active_dirs=active)
+            return {**result, "kind": "success", "is_job_running": False, "message": "已清空干声缓存"}
+
+        return self._run_cache_action(clear, values)
+
     def _track(self, item_id: str, text: str) -> None:
         """吃日志：更新阶段，顺便把 B 站原标题抓下来（页面和台词都用它，比 BV 号好读）。"""
+        if text.startswith("工作目录："):
+            cache_manager.write_json(self._job_marker(item_id), {"job_dir": text.partition("：")[2]})
         if self._queue is not None:
             self._queue.note_log(item_id, text)
         found = _title_in(text)
@@ -1184,7 +1351,8 @@ class NanamiCoverPlugin(PluginBase):
             settings = self._store.get() if self._store else None
             if settings is None:
                 return
-            self._ensure_player().set_volume(float(settings.player_volume))
+            if self._player is not None:
+                self._player.set_volume(float(settings.player_volume))
         except Exception:  # noqa: BLE001
             logger.debug("nanami_cover: 同步播放器设置失败", exc_info=True)
 
@@ -1199,8 +1367,11 @@ class NanamiCoverPlugin(PluginBase):
     def _write_snapshot_safe(self) -> None:
         """播放器状态变了就刷新 queue.json（点歌台页面读它）。"""
         try:
-            if self._queue is not None:
-                self._queue.refresh_snapshot(extra={"playback": self._player_snapshot()})
+            if self._queue is not None and self._player is not None:
+                with self._snapshot_lock:
+                    playback = self._player_snapshot()
+                    cache_manager.write_json(_control_dir(self._state_root) / "playback.json", playback)
+                    self._queue.refresh_snapshot(extra={"playback": playback})
         except Exception:  # noqa: BLE001
             logger.debug("nanami_cover: 刷新播放快照失败", exc_info=True)
 
@@ -1214,6 +1385,8 @@ class NanamiCoverPlugin(PluginBase):
         current = snap.get("current")
         return {
             "current": {
+                "id": current.get("id", ""),
+                "path": current.get("path", ""),
                 "title": current.get("title", ""),
                 "duration": float(snap.get("duration") or 0.0),
                 "started_at": float(current.get("added_at") or 0.0),
@@ -1223,46 +1396,46 @@ class NanamiCoverPlugin(PluginBase):
                 "lyric": self._lyrics.current_text() if snap.get("playing") else "",
                 "updatedAt": float(time.time()),
             } if current else None,
-            "waiting": [{"title": one.get("title", ""), "duration": float(one.get("duration") or 0.0),
+            "waiting": [{"title": one.get("title", ""), "path": one.get("path", ""),
+                         "duration": float(one.get("duration") or 0.0),
                          "queued_at": float(one.get("added_at") or 0.0)} for one in snap.get("waiting") or []],
             "recent": [],
         }
 
     def _start_playback_ticker(self) -> None:
-        """两个守护线程：消费别处发来的切歌请求；每 1 秒刷新一次播放进度。"""
-        if getattr(self, "_ticker_started", False):
+        """Consume bridge commands in chat and periodically refresh playback progress."""
+        if self._ticker_started:
             return
+        self._acquire_consumer_lock()
         self._ticker_started = True
-        state_root = self._state_root
 
         def consume() -> None:
-            while True:
+            while not self._playback_stop.is_set():
                 try:
-                    if _consume_skip_request(state_root):
-                        player = self._ensure_player()
-                        if player.pending() > 0:
-                            player.skip()
-                            logger.info("nanami_cover: 收到切歌请求，已切")
+                    self._consume_playback_commands()
                 except Exception:  # noqa: BLE001
-                    logger.debug("nanami_cover: 处理切歌请求失败", exc_info=True)
-                time.sleep(0.4)
+                    logger.debug("nanami_cover: 处理播放指令失败", exc_info=True)
+                self._playback_stop.wait(0.2)
 
         def tick() -> None:
-            last = ""
-            while True:
+            last = None
+            while not self._playback_stop.is_set():
                 try:
                     player = getattr(self, "_player", None)
-                    if player is not None and player.pending() > 0:
+                    if player is not None:
                         snap = player.snapshot()
-                        signature = f"{snap.get('index')}:{snap.get('state')}:{snap.get('position')}"
-                        if signature != last:
+                        settings = self._store.get() if self._store else None
+                        if settings and settings.player_volume != snap["volume"]:
+                            player.set_volume(settings.player_volume)
+                        signature = (snap.get("index"), snap.get("state"), snap.get("position"))
+                        if player.pending() > 0 and signature != last:
                             last = signature
                             self._write_snapshot_safe()
                 except Exception:  # noqa: BLE001
                     logger.debug("nanami_cover: 刷新播放进度失败", exc_info=True)
-                time.sleep(1.0)
+                self._playback_stop.wait(1.0)
 
-        threading.Thread(target=consume, name="nanami-cover-skip-watch", daemon=True).start()
+        threading.Thread(target=consume, name="nanami-cover-controls", daemon=True).start()
         threading.Thread(target=tick, name="nanami-cover-progress", daemon=True).start()
 
     # ── 模型：状态 / 下载 / 刷新（设置页那两颗按钮的后端）────────────────
@@ -1491,17 +1664,124 @@ class NanamiCoverPlugin(PluginBase):
         return seen
 
     def _skip_song(self) -> bool:
-        """切歌：本进程有歌在放就自己切；否则把请求写进控制文件，让放歌那个进程切。
+        return self._dispatch_playback({"action": "skip"})
 
-        为什么需要这一手：页面的按钮动作在 **bridge 进程**里跑，而播放器在**聊天进程**里，
-        直接 `player.skip()` 那边是空列表，等于什么都没做（实测：点一下只是界面重刷）。
-        """
-        player = self._ensure_player()
-        if player.pending() > 0:
-            return player.skip()
-        if _request_skip(self._state_root):
-            logger.info("nanami_cover: 本进程没在放，切歌请求已转给聊天进程")
+    def _consumer_lock_path(self) -> Path:
+        return _control_dir(self._state_root) / "player-consumer.lock"
+
+    def _acquire_consumer_lock(self) -> bool:
+        with self._consumer_lock_guard:
+            if self._consumer_lock_handle is not None:
+                return True
+            path = self._consumer_lock_path()
+            stream = None
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                stream = path.open("a+b")
+                if os.name == "nt":
+                    import msvcrt
+
+                    stream.seek(0)
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._consumer_lock_handle = stream
+                return True
+            except OSError:
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+                return False
+
+    def _release_consumer_lock(self) -> None:
+        with self._consumer_lock_guard:
+            handle = self._consumer_lock_handle
+            self._consumer_lock_handle = None
+        if handle is not None:
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+    def _has_remote_consumer(self) -> bool:
+        with self._consumer_lock_guard:
+            if self._consumer_lock_handle is not None:
+                return False
+        try:
+            with cache_manager.file_lock(self._consumer_lock_path(), timeout=0):
+                return False
+        except TimeoutError:
             return True
+        except OSError:
+            return False
+
+    def _ensure_local_playback_owner(self) -> bool:
+        if self._ticker_started or (self._player is not None and self._player.pending() > 0):
+            return True
+        if self._has_remote_consumer():
+            return False
+        if not self._acquire_consumer_lock():
+            return False
+        self._ensure_player()
+        self._apply_player_settings()
+        self._start_playback_ticker()
+        return True
+
+    def _dispatch_playback(self, command: dict) -> bool:
+        if self._ticker_started or (self._player is not None and self._player.pending() > 0):
+            return self._execute_playback_command(command)
+        if command.get("action") == "play_file":
+            if self._ensure_local_playback_owner():
+                return self._execute_playback_command(command)
+            return _request_playback(self._state_root, command)
+        if self._has_remote_consumer():
+            return _request_playback(self._state_root, command)
+        return False
+
+    def _consume_playback_commands(self) -> None:
+        if not _control_dir(self._state_root).is_dir():
+            return
+        with self._cache_lock():
+            if _consume_skip_request(self._state_root):
+                self._execute_playback_command({"action": "skip"})
+            for path in _command_paths(self._state_root):
+                command = cache_manager.read_json(path)
+                try:
+                    path.unlink()
+                    self._execute_playback_command(command)
+                except (OSError, ValueError, RuntimeError):
+                    logger.debug("nanami_cover: 播放指令执行失败", exc_info=True)
+
+    def _execute_playback_command(self, command: dict) -> bool:
+        action = command.get("action")
+        if action == "play_file":
+            mode = command.get("mode")
+            if mode not in ("now", "enqueue"):
+                raise ValueError("无效的播放方式")
+            audio = cache_manager.cached_final(_work_dir(), str(command.get("path") or ""))
+            sidecar = sidecar_lyrics_path(audio)
+            query = str(command.get("query") or "")
+            has_sidecar = cache_manager.is_safe_file(sidecar) and (command.get("lyrics_path") or "") in ("", str(sidecar))
+            lyrics_file = str(sidecar) if (query or has_sidecar) and not _is_shared_legacy_lyrics_path(sidecar) else ""
+            self._queue_cover_audio(
+                str(audio), str(command.get("title") or ""), str(command.get("singer") or ""),
+                lyrics_file=lyrics_file, mode=mode, autoplay=command.get("autoplay") is not False,
+                query=query, job_dir=str(audio.parent),
+            )
+            return True
+        player = self._player
+        if player is None:
+            return False
+        if action == "skip":
+            return player.skip()
+        if action == "toggle_pause":
+            return player.toggle()
+        if action == "seek":
+            return player.seek(_seek_position(command.get("position")), track_id=str(command.get("track_id") or ""))
         return False
 
     def _enqueue_playback(self, character: str, speech: str, audio: str) -> None:
@@ -1535,6 +1815,7 @@ class NanamiCoverPlugin(PluginBase):
         duration: float,
         lyrics_file: Path,
         vocal_path: str,
+        audio: str,
     ) -> None:
         def worker() -> None:
             try:
@@ -1548,9 +1829,12 @@ class NanamiCoverPlugin(PluginBase):
                 if fetched is None or not fetched.lines:
                     logger.info("nanami_cover: 未找到《%s》的同步歌词", title)
                     return
-                if vocal_path:
+                if vocal_path and Path(vocal_path).is_file():
                     calibrate_offset(fetched, vocal_path)
-                save_lyrics(lyrics_file, fetched)
+                with self._cache_lock():
+                    if not Path(audio).is_file():
+                        return
+                    save_lyrics(lyrics_file, fetched)
                 self._lyrics.attach_track(track_id, fetched)
                 logger.info(
                     "nanami_cover: 歌词就绪《%s》（来源=%s, %d句, 偏移=%.2fs）",
@@ -1560,6 +1844,30 @@ class NanamiCoverPlugin(PluginBase):
                 logger.debug("nanami_cover: 后台拉取歌词失败《%s》", title, exc_info=True)
 
         threading.Thread(target=worker, name="nanami-cover-lyrics", daemon=True).start()
+
+    def _queue_cover_audio(self, audio: str, title: str, singer: str, *, lyrics_file: str,
+                           mode: str = "enqueue", autoplay: bool = True, query: str = "", job_dir: str = "") -> None:
+        player = self._ensure_player()
+        if mode == "now":
+            track = player.play_now(audio, title, lyrics_path=lyrics_file, singer=singer)
+        else:
+            track = player.enqueue(audio, title, lyrics_path=lyrics_file, singer=singer, autoplay=autoplay)
+        settings = self._store.get() if self._store else None
+        if not lyrics_file or not settings or not settings.lyrics_enabled:
+            return
+        path = Path(lyrics_file)
+        loaded = load_lyrics(path) if cache_manager.is_safe_file(path) else None
+        if loaded is not None:
+            if query and loaded.source not in ("local_lrc", "local_srt", "local_vtt") and loaded.calibration != CALIBRATION_VERSION:
+                vocal_path = _manifest_vocal_path(job_dir)
+                if vocal_path:
+                    loaded.offset = loaded.raw_offset
+                    calibrate_offset(loaded, vocal_path)
+                    save_lyrics(path, loaded)
+            self._lyrics.attach_track(track.id, loaded)
+        elif query:
+            self._prepare_lyrics_async(track_id=track.id, query=query, title=title, duration=track.duration,
+                                       lyrics_file=path, vocal_path=_manifest_vocal_path(job_dir), audio=audio)
 
     def _deliver(self, job: CoverJob) -> None:
         settings = self._store.get() if self._store else None
@@ -1576,51 +1884,15 @@ class NanamiCoverPlugin(PluginBase):
         logger.info("nanami_cover: 交付《%s》 singer=%s audio=%s 时长=%.1fs", title, singer, bool(audio), _audio_seconds(audio))
         if audio:
             lyrics_file = sidecar_lyrics_path(audio)
-            work_dir = _work_dir().resolve()
-            if job.job_dir and lyrics_file.parent.resolve() == work_dir:
-                job_dir = Path(job.job_dir).resolve()
-                if job_dir != work_dir and job_dir.is_dir():
-                    lyrics_file = sidecar_lyrics_path(job_dir / Path(job.final).name)
-            cached_lyrics = job.lyrics_path
             job.lyrics_path = "" if _is_shared_legacy_lyrics_path(lyrics_file) else str(lyrics_file)
-            player = self._ensure_player()
-            track = player.enqueue(audio, title, lyrics_path=job.lyrics_path, singer=singer)
-            if not settings.player_autoplay:
-                player.pause()      # 只排进列表，等主人说"放吧"
-            if settings.lyrics_enabled and job.lyrics_path:
-                loaded = load_lyrics(lyrics_file)
-                if loaded is None and cached_lyrics and not _is_shared_legacy_lyrics_path(cached_lyrics):
-                    original_sidecar = sidecar_lyrics_path(job.final)
-                    if (
-                        original_sidecar != lyrics_file
-                        and Path(cached_lyrics).resolve() == original_sidecar.resolve()
-                    ):
-                        loaded = load_lyrics(original_sidecar)
-                if loaded is not None:
-                    if (
-                        loaded.source not in ("local_lrc", "local_srt", "local_vtt")
-                        and loaded.calibration != CALIBRATION_VERSION
-                    ):
-                        vocal_path = _manifest_vocal_path(job.job_dir)
-                        if vocal_path:
-                            loaded.offset = loaded.raw_offset
-                            calibrate_offset(loaded, vocal_path)
-                            save_lyrics(lyrics_file, loaded)
-                            logger.info(
-                                "nanami_cover: 重新校准歌词偏移《%s》（偏移=%.2fs）",
-                                title, loaded.offset,
-                            )
-                    self._lyrics.attach_track(track.id, loaded)
+            with self._cache_lock():
+                if self._ensure_local_playback_owner():
+                    self._queue_cover_audio(audio, title, singer, lyrics_file=job.lyrics_path,
+                                            autoplay=settings.player_autoplay, query=job.query, job_dir=job.job_dir)
                 else:
-                    vocal_path = _manifest_vocal_path(job.job_dir)
-                    self._prepare_lyrics_async(
-                        track_id=track.id,
-                        query=job.query,
-                        title=title,
-                        duration=track.duration,
-                        lyrics_file=lyrics_file,
-                        vocal_path=vocal_path,
-                    )
+                    self._dispatch_playback({"action": "play_file", "mode": "enqueue", "path": str(Path(audio).resolve()),
+                                             "title": title, "singer": singer, "lyrics_path": job.lyrics_path,
+                                             "autoplay": settings.player_autoplay, "query": job.query})
         self._lyrics.notify_delivery_speech(grace_s=2.5)
         _emit(singer, speech, "", system=False)
 
@@ -1707,7 +1979,8 @@ def _work_dir() -> Path:
 
 
 def _is_shared_legacy_lyrics_path(path: str | Path) -> bool:
-    return Path(path).resolve() == (_work_dir() / "final_mix.lyrics.json").resolve()
+    path = Path(path)
+    return path.parent.resolve() == _work_dir().resolve() and path.name.lower() == "final_mix.lyrics.json"
 
 
 def _localize(path: str) -> str:
@@ -1729,6 +2002,9 @@ def _localize(path: str) -> str:
         parent_name = source.parent.name or resolved_source.parent.name or "external"
         target = target_dir / f"{parent_name}_{source.name}"
         shutil.copy2(source, target)
+        lyrics = sidecar_lyrics_path(source)
+        if cache_manager.is_safe_file(lyrics):
+            shutil.copy2(lyrics, sidecar_lyrics_path(target))
         return str(target)
     except OSError:
         logger.warning("nanami_cover: 复制成品失败，直接用原路径 %s", source)
@@ -1937,6 +2213,7 @@ def _profile(settings, source: str, skip_rvc: bool, pitch_mode: str = "") -> str
         f"source={source}",
         f"pitch={pitch_mode or settings.pitch_mode}:{settings.pitch_target_hz:g}:{settings.pitch_max_shift}"
         f":{settings.pitch_max_down}:{settings.pitch_max_up}",
+        f"output_format={settings.output_format}",
     ])
 
 
@@ -1959,22 +2236,23 @@ def _bvid_in(text: str) -> str:
 
 CONTROL_DIR_NAME = "control"
 SKIP_REQUEST = "skip.request"
-SKIP_ACK = "skip.done"
 
 
 def _control_dir(state_root: Path) -> Path:
     return Path(state_root) / CONTROL_DIR_NAME
 
 
-def _request_skip(state_root: Path) -> bool:
-    """把"切歌"写成一个请求文件（给拥有播放器的那个进程看）。"""
+def _command_paths(state_root: Path) -> list[Path]:
+    return sorted(path for path in _control_dir(state_root).glob("cmd_*.json") if cache_manager.is_safe_file(path))
+
+
+def _request_playback(state_root: Path, command: dict) -> bool:
     try:
-        target = _control_dir(state_root)
-        target.mkdir(parents=True, exist_ok=True)
-        (target / SKIP_REQUEST).write_text(str(time.time()), encoding="utf-8")
+        name = f"cmd_{time.time_ns():020d}_{uuid.uuid4().hex}.json"
+        cache_manager.write_json(_control_dir(state_root) / name, command)
         return True
-    except OSError:
-        logger.debug("nanami_cover: 写切歌请求失败", exc_info=True)
+    except (OSError, ValueError):
+        logger.debug("nanami_cover: 写播放指令失败", exc_info=True)
         return False
 
 
@@ -1985,12 +2263,27 @@ def _consume_skip_request(state_root: Path) -> bool:
     """
     marker = _control_dir(state_root) / SKIP_REQUEST
     try:
-        if not marker.is_file():
-            return False
-        marker.unlink(missing_ok=True)
+        marker.unlink()
         return True
     except OSError:
         return False
+
+
+def _seek_position(value: Any) -> float:
+    try:
+        position = float(value)
+        if math.isfinite(position):
+            return position
+    except (TypeError, ValueError, OverflowError):
+        pass
+    raise ValueError("无效的播放位置")
+
+
+def _item_ids(values: dict) -> list | None:
+    item_ids = values.get("item_ids")
+    if item_ids is not None and (not isinstance(item_ids, list) or not item_ids):
+        raise ValueError("请选择要清理的歌曲")
+    return item_ids
 
 
 _PLAYER: "Player | None" = None
@@ -2013,10 +2306,10 @@ def _manifest_vocal_path(job_dir: str) -> str:
         return ""
     try:
         data = json.loads(manifest.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
+        if isinstance(data, dict) and data.get("artifact_retention") != "final_only":
             for key in ("vocals", "dereverb"):
                 cand = str(data.get(key) or "").strip()
-                if cand and Path(cand).is_file():
+                if cand and cache_manager.is_safe_file(Path(cand)):
                     return cand
     except Exception:  # noqa: BLE001
         pass
@@ -2029,8 +2322,10 @@ def _shared_player(on_change, *, on_tick=None) -> "Player":
     if _PLAYER is None:
         logger.info("nanami_cover: 建立内置播放器（pygame 专用声道）")
         _PLAYER = Player(PygameBackend(), on_change=on_change, on_tick=on_tick)
-    elif on_tick is not None:
-        _PLAYER.set_on_tick(on_tick)
+    else:
+        _PLAYER.set_on_change(on_change)
+        if on_tick is not None:
+            _PLAYER.set_on_tick(on_tick)
     return _PLAYER
 
 
@@ -2142,17 +2437,7 @@ def _wait_playback_idle(*, settings_timeout: float) -> bool:
 
 
 def _audio_seconds(path: str) -> float:
-    if not path:
-        return 0.0
-    try:
-        import wave
-
-        with wave.open(str(path), "rb") as handle:
-            frames = handle.getnframes()
-            rate = handle.getframerate() or 1
-            return float(frames) / float(rate)
-    except Exception:  # noqa: BLE001
-        return 0.0
+    return audio_seconds(path)
 
 
 def _wait_played(duration: float) -> None:

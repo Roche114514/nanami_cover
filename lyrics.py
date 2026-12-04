@@ -94,8 +94,8 @@ class DialogSnapshot:
 
 
 def sidecar_lyrics_path(audio_path: str | Path) -> Path:
-    path = Path(str(audio_path))
-    return path.with_suffix(".lyrics.json")
+    """Return the lyrics file next to an audio file, independent of its format."""
+    return Path(audio_path).with_suffix(".lyrics.json")
 
 
 def save_lyrics(path: str | Path, track: LyricTrack) -> None:

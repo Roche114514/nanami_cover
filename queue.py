@@ -15,9 +15,7 @@
 
 from __future__ import annotations
 
-import json
 import logging
-import os
 import threading
 import time
 import uuid
@@ -25,12 +23,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-try:  # 规范 12：插件日志走 SDK 门面
-    from sdk.logging import get_logger as _sdk_get_logger
+from .cache_manager import file_lock, read_json, write_json
 
-    logger = _sdk_get_logger(__name__, plugin_id="community.nanami.cover")
-except Exception:  # noqa: BLE001  # 子进程/独立运行时没有 sdk
-    logger = logging.getLogger(__name__)
+logger = logging.getLogger(__name__)
 
 STATE_QUEUED = "queued"
 STATE_RUNNING = "running"
@@ -103,11 +98,13 @@ class CoverQueue:
         self,
         *,
         snapshot_path: Path | None = None,
+        playback_path: Path | None = None,
         max_keep: int = 20,
     ) -> None:
         self._lock = threading.Lock()
         self._items: list[QueueItem] = []
         self._snapshot_path = Path(snapshot_path) if snapshot_path else None
+        self._playback_path = playback_path
         self._max_keep = max(3, int(max_keep))
         self._worker: threading.Thread | None = None
         self._running_id = ""
@@ -134,7 +131,7 @@ class CoverQueue:
         with self._lock:
             if extra is not None:
                 self._extra = dict(extra)
-            self._write_snapshot_locked()
+            self._write_snapshot_locked(playback_only=extra is not None and self._playback_path is not None)
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -269,17 +266,24 @@ class CoverQueue:
             "recent": [one.as_dict() for one in self._items if one.state != STATE_QUEUED and one is not running][-10:],
             "pending": len(queued) + (1 if running else 0),
             **self._extra,
+            **({"playback": read_json(self._playback_path)} if self._playback_path else {}),
         }
 
-    def _write_snapshot_locked(self) -> None:
+    def _write_snapshot_locked(self, *, playback_only: bool = False) -> None:
         if self._snapshot_path is None:
             return
-        payload = self._snapshot_locked()
         try:
-            self._snapshot_path.parent.mkdir(parents=True, exist_ok=True)
-            temp = self._snapshot_path.with_suffix(self._snapshot_path.suffix + ".tmp")
-            temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(temp, self._snapshot_path)
+            if self._playback_path is None:
+                write_json(self._snapshot_path, self._snapshot_locked())
+                return
+            with file_lock(self._playback_path.with_name("queue.lock")):
+                payload = read_json(self._snapshot_path) if playback_only else {}
+                if payload:
+                    # The bridge may own the synthesis queue while chat owns playback.
+                    payload.update(updated_at=time.time(), playback=read_json(self._playback_path))
+                else:
+                    payload = self._snapshot_locked()
+                write_json(self._snapshot_path, payload)
         except OSError:
             logger.warning("nanami_cover: 写队列快照失败 %s", self._snapshot_path)
 

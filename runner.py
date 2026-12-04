@@ -431,7 +431,7 @@ def reuse_previous_source(bvid: str, work_root: Path, target_dir: Path) -> Path 
     return target if target.is_file() else None
 
 
-def bili_download(bvid_or_url: str, out_dir: Path) -> Path:
+def bili_download(bvid_or_url: str, out_dir: Path) -> tuple[Path, str]:
     """直接走 B 站的 playurl 接口取音频流。
 
     为什么不 yt-dlp：B 站现在对视频页也上风控，yt-dlp 实测 412；而"访问首页拿 buvid3 +
@@ -495,7 +495,7 @@ def bili_download(bvid_or_url: str, out_dir: Path) -> Path:
                 if written < 20000:
                     raise RuntimeError(f"太小（{written} 字节）")
                 log(f"音频流已下载：{written} 字节")
-                return to_wav(target, out_dir / "source.wav")
+                return to_wav(target, out_dir / "source.wav"), title
             except Exception as exc:  # noqa: BLE001
                 last_error = f"{type(exc).__name__}: {str(exc)[:160]}"
                 log(f"  这个源不行：{last_error}")
@@ -2087,8 +2087,8 @@ def mix_loudness(vocals: Path, instrumental: Path | None, final: Path, log_,
 
 
 # ── 主流程 ────────────────────────────────────────────────────────────────
-def resolve_source(root: Path, system_config, request: dict) -> tuple[Path, str]:
-    """→ (音频文件, 歌名)。本地文件直接用；远程先下载。"""
+def resolve_source(root: Path, system_config, request: dict) -> tuple[Path | None, str, str]:
+    """Return the local audio file or download URL, with a display title."""
     source = str(request.get("source") or "bilibili").strip().lower()
     query = str(request.get("query") or "").strip().strip('"')
     if not query:
@@ -2103,22 +2103,55 @@ def resolve_source(root: Path, system_config, request: dict) -> tuple[Path, str]
             raise FileNotFoundError(f"找不到这个音频文件：{path}")
         if path.suffix.lower() not in AUDIO_SUFFIXES:
             raise ValueError(f"不支持的格式：{path.suffix}")
-        return path, path.stem
+        return path, path.stem, ""
 
     if source in ("bilibili",):
         if re.fullmatch(r"BV[A-Za-z0-9]+", query, re.I):
-            return None, query  # type: ignore[return-value]  # 交给下面下载
+            return None, query, query
         if query.startswith("http"):
-            return None, query  # type: ignore[return-value]
+            return None, Path(query).name or query, query
         rows = patched_bilibili_search(query, limit=8)
         if not rows:
             raise RuntimeError("B站没搜到")
         index = max(0, min(int(request.get("pick_index") or 0), len(rows) - 1))
         chosen = rows[index]
         log(f"选用 B站：{chosen['title']}（{chosen['url']}）")
-        return None, chosen["url"]  # type: ignore[return-value]
+        return None, chosen["title"], chosen["url"]
 
     raise ValueError(f"未知来源：{source}")
+
+
+def finalize_mix(wav: Path, request: dict, manifest: dict, system_config) -> Path:
+    artifacts = _sibling_module("cache_manager.py")
+    audio_format = artifacts.output_format(request.get("output_format"))
+    retention = artifacts.artifact_retention(request.get("artifact_retention"))
+    if not wav.is_file() or not wav.stat().st_size:
+        raise RuntimeError("混音成品为空")
+    duration = _sibling_module("player.py").audio_seconds(wav)
+    final = wav.with_suffix(f".{audio_format}")
+    if final != wav:
+        codec = ["-c:a", "flac"] if audio_format == "flac" else ["-c:a", "libmp3lame", "-b:a", "320k"]
+        try:
+            result = subprocess.run(
+                [ffmpeg_bin(system_config), "-nostdin", "-loglevel", "error", "-y", "-i", str(wav),
+                 "-vn", *codec, str(final)],
+                capture_output=True, text=True, errors="replace", timeout=300, **_no_window(),
+            )
+            if result.returncode or not final.is_file() or not final.stat().st_size:
+                raise RuntimeError(f"{audio_format.upper()} 转码失败：{result.stderr.strip()[-400:]}")
+        except Exception:
+            final.unlink(missing_ok=True)
+            raise
+        wav.unlink()
+
+    artifacts.write_json(final.parent / "manifest.json", {
+        **manifest, "singer": str(request.get("singer") or ""), "created_at": time.time(),
+        "duration": duration, "output_format": audio_format, "artifact_retention": retention,
+        "final_mix": str(final),
+    })
+    if retention == "final_only":
+        artifacts.prune_artifacts(final)
+    return final
 
 
 def main(argv: list[str]) -> int:
@@ -2274,10 +2307,10 @@ def run_request(request: dict, root: Path, pipeline: Path,
         work_root = Path(given).expanduser().resolve() if given else             Path(system_config.music_cover_work_dir or "./data/music_cover").resolve()
         work_root.mkdir(parents=True, exist_ok=True)
 
-        audio, title = resolve_source(root, system_config, request)
+        audio, title, url = resolve_source(root, system_config, request)
         timer.mark("找音源")
         if audio is None:
-            bvid = re.search(r"(BV[A-Za-z0-9]+)", title or "")
+            bvid = re.search(r"(BV[A-Za-z0-9]+)", url, re.I)
             label = bvid.group(1) if bvid else "remote"
         else:
             label = audio.stem
@@ -2286,7 +2319,6 @@ def run_request(request: dict, root: Path, pipeline: Path,
         emit(type="log", text=f"工作目录：{job_dir}")
 
         if audio is None:
-            url = title
             if "bilibili" in url or "/video/BV" in url or url.upper().startswith("BV"):
                 found = re.search(r"(BV[A-Za-z0-9]+)", url, re.I)
                 reused = None
@@ -2299,10 +2331,10 @@ def run_request(request: dict, root: Path, pipeline: Path,
                     emit(type="log", text=f"复用上次下载的源音频：{reused.parent.parent.name}")
                     audio = reused
                 else:
-                    audio = bili_download(url, job_dir / "download")
+                    audio, downloaded_title = bili_download(url, job_dir / "download")
+                    title = downloaded_title or title
             else:
                 audio = download(url, job_dir / "download")
-            title = Path(url).name or title
         else:
             audio = to_wav(audio, job_dir / "download" / "source.wav")
         emit(type="log", text=f"源音频：{audio}")
@@ -2477,35 +2509,32 @@ def run_request(request: dict, root: Path, pipeline: Path,
         final = mix_audio(converted, instrumental_for_mix, job_dir / "final_mix.wav", log,
                           vocal_gain=float(request.get("vocal_gain") or 1.0),
                           system_config=system_config, backing=backing_shifted)
-        (job_dir / "manifest.json").write_text(
-            json.dumps(
-                {"title": title, "source_audio": str(audio), "vocals": str(vocals),
-                 "instrumental": str(instrumental),
-                 "backing": str(backing_for_mix) if backing_for_mix else "",
-                 "dereverb": str(dry) if dry else "",
-                 "converted_vocals": str(converted),
-                 "final_mix": str(final),
-                 # 记下这次到底用了什么，方便以后对比"为什么这一版不一样"
-                 "harmony_mode": harmony_mode,
-                 "karaoke_model": karaoke_model,
-                 "conversion_engine": engine,
-                 "svc_ref_audio": svc_ref,
-                 "svc_steps": svc_steps,
-                 "svc_cfg_rate": svc_cfg_rate,
-                 "svc_f0_clean": svc_f0_clean,
-                 "svc_mix_mode": mix_mode,
-                 "separator_model": str(request.get("separator_model") or ""),
-                 "sep_overlap": sep_overlap,
-                 "stem_cache_hit": stem_cache_hit,
-                 "dereverb_model": str(request.get("dereverb_model") or ""),
-                 "rvc_model": str(request.get("model") or ""),
-                 "rvc_index_rate": request.get("index_rate"),
-                 "pitch": pitch,
-                 "vocal_gain": request.get("vocal_gain")},
-                ensure_ascii=False, indent=2,
-            ),
-            encoding="utf-8",
-        )
+        manifest = {
+            "title": title,
+            "source_audio": str(audio),
+            "vocals": str(vocals),
+            "instrumental": str(instrumental),
+            "backing": str(backing_for_mix) if backing_for_mix else "",
+            "dereverb": str(dry) if dry else "",
+            "converted_vocals": str(converted),
+            "harmony_mode": harmony_mode,
+            "karaoke_model": karaoke_model,
+            "conversion_engine": engine,
+            "svc_ref_audio": svc_ref,
+            "svc_steps": svc_steps,
+            "svc_cfg_rate": svc_cfg_rate,
+            "svc_f0_clean": svc_f0_clean,
+            "svc_mix_mode": mix_mode,
+            "separator_model": str(request.get("separator_model") or ""),
+            "sep_overlap": sep_overlap,
+            "stem_cache_hit": stem_cache_hit,
+            "dereverb_model": str(request.get("dereverb_model") or ""),
+            "rvc_model": str(request.get("model") or ""),
+            "rvc_index_rate": request.get("index_rate"),
+            "pitch": pitch,
+            "vocal_gain": request.get("vocal_gain"),
+        }
+        final = finalize_mix(final, request, manifest, system_config)
         timer.mark("混音")
         heavy_lock.__exit__(None, None, None)
         emit(type="log", text=timer.summary())

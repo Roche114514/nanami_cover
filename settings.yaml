@@ -5,8 +5,6 @@
 enabled: true
 # 用哪个角色的身份唱（她做完会把成品当这个角色的语音推回聊天）
 character_name: 七海千秋
-# 点歌时的角色别名。格式：别名=正式角色名；或 正式角色名: 别名1, 别名2。多条用分号或换行隔开。
-singer_aliases: ""
 
 # 跑重活的那个安装目录：里面要有 live/music_cover_pipeline.py，并且它的 runtime 装了
 # torch / audio-separator。使用 RVC 时还需要 rvc-python。
@@ -94,6 +92,10 @@ cache: true
 timeout: 900
 # 做完要不要把成品放出来
 deliver_audio: true
+# 成品格式：wav / flac / mp3（320 kbps）
+output_format: wav
+# final_only 仅保留成品、清单和歌词；full_project 保留完整工程
+artifact_retention: final_only
 # 成品走哪条通道：
 #   effect = 宿主的音效通道（一次性、放完为止、和她说话互不打断）← 默认
 #   voice  = 当成她的一条语音（和台词同一条通道，长音频会被播放上限/她的下一句打断）

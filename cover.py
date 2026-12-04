@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import svc
+from .cache_manager import artifact_retention, output_format
 from .sep_runner import validate_overlap
 
 try:  # 规范 12：插件日志走 SDK 门面
@@ -223,6 +224,8 @@ class CoverSettings:
     timeout: float = 900.0
     # 完成后要不要把成品当"她的语音"推进聊天
     deliver_audio: bool = True
+    artifact_retention: str = "final_only"
+    output_format: str = "wav"
     # 完成时她说的话；{title} 会被换成歌名
     done_speech: str = "唱好了……《{title}》。你听着。"
     # 实时歌词：播放时显示在主对话框，聊天期间自动让位到立绘气泡
@@ -298,6 +301,8 @@ class CoverSettings:
             pitch_max_up=max(0, min(12, int(raw.get("pitch_max_up", base.pitch_max_up) or 0))),
             timeout=max(60.0, float(raw.get("timeout", base.timeout))),
             deliver_audio=bool(raw.get("deliver_audio", base.deliver_audio)),
+            artifact_retention=artifact_retention(raw.get("artifact_retention")),
+            output_format=output_format(raw.get("output_format")),
             done_speech=str(raw.get("done_speech") or base.done_speech),
             lyrics_enabled=bool(raw.get("lyrics_enabled", base.lyrics_enabled)),
             lyrics_hold_seconds=svc.bounded_number(raw.get("lyrics_hold_seconds"), base.lyrics_hold_seconds, 2.0, 20.0),
@@ -400,6 +405,8 @@ _SETTING_KEYS: tuple[str, ...] = (
     "cache",
     "timeout",
     "deliver_audio",
+    "artifact_retention",
+    "output_format",
     "done_speech",
     "player_volume",
     "player_autoplay",
@@ -508,6 +515,8 @@ class CoverJob:
     job_dir: str = ""
     lyrics_path: str = ""
     singer: str = ""
+    artifact_retention: str = "final_only"
+    output_format: str = "wav"
     error: str = ""
     # 显示用的歌名（B站的原标题 / 缓存里记的标题），比 job_dir 里的 BV 号好读
     title_hint: str = ""
@@ -747,6 +756,9 @@ class CoverRunner:
             separator_model=cfg.separator_model,
             sep_overlap=cfg.sep_overlap,
             harmony_mode=cfg.harmony_mode,
+            singer=cfg.character_name,
+            artifact_retention=cfg.artifact_retention,
+            output_format=cfg.output_format,
             bypass_cache=bypass_cache,
             **{key: getattr(cfg, key) for key in _SVC_KEYS},
         )
@@ -760,6 +772,8 @@ class CoverRunner:
              on_done: Callable[[CoverJob], None], on_log: Callable[[str], None] | None = None) -> None:
         request = {
             "query": job.query, "source": job.source, "pick_index": job.pick_index,
+            "singer": job.singer, "artifact_retention": job.artifact_retention,
+            "output_format": job.output_format,
             "skip_uvr": job.skip_uvr, "skip_rvc": job.skip_rvc,
             "model": job.model, "index": job.index,
             "vocal_gain": job.vocal_gain, "skip_deecho": job.skip_deecho,

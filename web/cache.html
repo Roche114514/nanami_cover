@@ -1,0 +1,420 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>音乐缓存</title>
+<style>
+  :root {
+    --bg: #121018;
+    --bg-2: #191522;
+    --panel: rgba(29, 25, 38, .92);
+    --panel-2: #252033;
+    --panel-3: #2d273d;
+    --line: rgba(255, 255, 255, .085);
+    --line-strong: rgba(255, 143, 177, .38);
+    --text: #f3effa;
+    --muted: #9f97b4;
+    --pink: #ff8fb1;
+    --pink-soft: #ffc0d3;
+    --violet: #b695ff;
+    --amber: #f3be72;
+    --green: #79dba4;
+    --red: #f28b8b;
+    --radius: 16px;
+    --shadow: 0 14px 36px rgba(0, 0, 0, .32);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background:
+      radial-gradient(900px 420px at 12% -12%, rgba(182, 149, 255, .20) 0%, transparent 62%),
+      radial-gradient(760px 380px at 92% -6%, rgba(255, 143, 177, .16) 0%, transparent 58%),
+      var(--bg);
+    color: var(--text);
+    font: 14px/1.6 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    padding: 20px 16px 48px;
+  }
+  .shell { max-width: 920px; margin: 0 auto; }
+  .bar, .tools, .badges { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .bar { margin-bottom: 14px; justify-content: space-between; }
+  h1 { font-size: 20px; font-weight: 700; margin: 0; letter-spacing: .3px; }
+  h2 { color: var(--pink-soft); font-size: 12px; margin: 0; letter-spacing: .6px; }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 16px 18px;
+    margin-bottom: 12px;
+    box-shadow: var(--shadow);
+  }
+  .hero {
+    background: linear-gradient(155deg, rgba(44, 34, 62, .95) 0%, rgba(26, 22, 35, .95) 75%);
+    border-color: rgba(255, 143, 177, .22);
+  }
+  .metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 12px 0; }
+  .metric { background: var(--panel-2); border: 1px solid var(--line); border-radius: 11px; padding: 9px 12px; }
+  .metric strong { display: block; font-size: 19px; font-variant-numeric: tabular-nums; }
+  .meta { font-size: 12px; color: var(--muted); }
+  .filters { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; margin-bottom: 12px; }
+  input[type="search"], select {
+    width: 100%;
+    background: var(--panel-2);
+    border: 1px solid var(--line);
+    border-radius: 11px;
+    color: var(--text);
+    padding: 9px 12px;
+    font: inherit;
+    font-size: 13px;
+  }
+  input[type="search"]:focus, select:focus { outline: none; border-color: var(--pink); background: #2b243a; }
+  button {
+    border: 1px solid var(--line);
+    background: var(--panel-2);
+    color: var(--text);
+    border-radius: 10px;
+    padding: 8px 14px;
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+    transition: border-color .15s, background .15s, opacity .15s, transform .06s;
+  }
+  button:hover:not(:disabled) { border-color: var(--pink); }
+  button:active:not(:disabled) { transform: translateY(1px); }
+  button:disabled { opacity: .42; cursor: default; }
+  button.primary { background: linear-gradient(140deg, #ff7ea6 0%, #c77dff 100%); color: #160f1d; font-weight: 700; border-color: transparent; }
+  button.primary:hover:not(:disabled) { filter: brightness(1.06); }
+  button.mini { padding: 4px 9px; font-size: 12px; border-radius: 8px; }
+  button.danger:hover:not(:disabled) { border-color: var(--red); color: var(--red); }
+  .check { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
+  input[type="checkbox"] { accent-color: var(--pink); }
+  .chip { border: 1px solid var(--line); border-radius: 999px; background: var(--panel-2); color: var(--muted); font-size: 11px; padding: 1px 8px; }
+  .chip.svc { color: var(--violet); }
+  .chip.rvc { color: var(--pink-soft); }
+  .chip.ok { color: var(--green); }
+  .chip.waiting { color: var(--amber); }
+  .song { display: flex; align-items: flex-start; gap: 10px; padding: 12px 0; border-top: 1px solid var(--line); }
+  .song input { margin-top: 6px; }
+  .song-main { flex: 1; min-width: 0; }
+  .song-title { margin: 0 0 4px; font-size: 14px; overflow-wrap: anywhere; }
+  .song-main .meta { margin: 5px 0 0; }
+  .song-actions { justify-content: flex-end; }
+  #songs { margin-top: 10px; }
+  .empty { text-align: center; color: var(--muted); padding: 20px 0 8px; }
+  #toast {
+    position: fixed;
+    left: 50%;
+    bottom: 20px;
+    transform: translateX(-50%) translateY(10px);
+    max-width: min(640px, 90vw);
+    background: var(--panel-3);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 9px 16px;
+    font-size: 13px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, .5);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .18s, transform .18s;
+    z-index: 30;
+  }
+  #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  #toast.ok { border-color: rgba(121, 219, 164, .45); color: var(--text); }
+  #toast.bad { border-color: rgba(242, 139, 139, .5); color: var(--red); }
+  @media (max-width: 680px) {
+    .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .song { display: grid; grid-template-columns: auto minmax(0, 1fr); }
+    .song-actions { grid-column: 2; justify-content: flex-start; }
+  }
+</style>
+</head>
+<body>
+<main class="shell">
+  <header class="bar">
+    <h1>音乐缓存</h1>
+    <button id="refresh">刷新</button>
+  </header>
+  <section class="card hero" aria-labelledby="usage-heading">
+    <h2 id="usage-heading">缓存占用</h2>
+    <div class="metrics">
+      <div class="metric"><span class="meta">总计</span><strong id="total-size">—</strong><span id="song-count" class="meta"></span></div>
+      <div class="metric"><span class="meta">成品音频</span><strong id="final-size">—</strong></div>
+      <div class="metric"><span class="meta">工程中间文件</span><strong id="project-size">—</strong><span id="project-count" class="meta"></span></div>
+      <div class="metric"><span class="meta">共享干声缓存</span><strong id="stem-size">—</strong><span id="stem-count" class="meta"></span></div>
+    </div>
+    <div class="tools">
+      <button id="prune-all" disabled>一键清理全部工程文件（仅留成品）</button>
+      <button id="clear-stems" class="danger" disabled>清空干声缓存</button>
+      <span id="running-note" class="meta"></span>
+    </div>
+  </section>
+  <section class="card" aria-label="已合成的歌曲">
+    <div class="filters">
+      <input id="search" type="search" placeholder="按歌名或歌手搜索" aria-label="搜索缓存歌曲">
+      <select id="sort" aria-label="排序">
+        <option value="newest">最新合成</option>
+        <option value="size">体积从大到小</option>
+        <option value="title">歌名</option>
+      </select>
+    </div>
+    <div class="tools">
+      <label class="check"><input id="select-all" type="checkbox" disabled> 全选当前结果</label>
+      <span id="selected-count" class="meta">已选 0 首</span>
+      <button id="prune-selected" class="mini" disabled>批量仅删工程</button>
+      <button id="delete-selected" class="mini danger" disabled>批量删除</button>
+    </div>
+    <div id="songs"><p class="empty">正在读取缓存…</p></div>
+  </section>
+</main>
+<div id="toast" role="status"></div>
+<script>
+"use strict";
+
+const PLUGIN = "community.nanami.cover";
+const DEFAULT_ACTION_BASE = "/api/plugins/" + PLUGIN + "/ui/cover_settings/actions";
+const el = (id) => document.getElementById(id);
+const runtime = { token: "", actionBase: DEFAULT_ACTION_BASE, controller: new AbortController(),
+  scan: null, running: false, busy: false, selected: new Set() };
+
+function toast(message, kind) {
+  const box = el("toast");
+  box.textContent = message;
+  box.className = "show" + (kind ? " " + kind : "");
+  window.clearTimeout(toast.timer);
+  toast.timer = window.setTimeout(() => { box.className = ""; }, 4500);
+}
+
+function tokenFromUrl() {
+  const params = new URLSearchParams(window.location.search);
+  return params.get("shinsekai_bridge_token") || params.get("token") || params.get("bridge_token") || "";
+}
+
+async function loadRuntime(force, signal = runtime.controller.signal) {
+  if (!force && runtime.token) return;
+  const fromUrl = tokenFromUrl();
+  if (fromUrl) runtime.token = fromUrl;
+  try {
+    const response = await fetch("./runtime.json?_=" + Date.now(), { cache: "no-store", signal });
+    if (response.ok) {
+      const data = await response.json();
+      if (signal.aborted) return;
+      if (!runtime.token || force) runtime.token = String(data.token || runtime.token || "");
+      runtime.actionBase = String(data.actionBase || DEFAULT_ACTION_BASE);
+    }
+  } catch (error) {
+    // 读不到时依赖 cookie 或 URL token
+  }
+}
+
+function withToken(url) {
+  const token = tokenFromUrl() || runtime.token;
+  if (!token) return url;
+  return url + (url.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(token);
+}
+
+async function callAction(actionId, values, signal = runtime.controller.signal) {
+  const base = (runtime.actionBase || DEFAULT_ACTION_BASE) + "/" + encodeURIComponent(actionId);
+  const doPost = async (useToken) => fetch(useToken ? withToken(base) : base, {
+    method: "POST",
+    credentials: "same-origin",
+    cache: "no-store",
+    signal,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ values: values || {} }),
+  });
+  let response = await doPost(true);
+  if (!response.ok && (response.status === 401 || response.status === 403)) {
+    await loadRuntime(true, signal);
+    response = await doPost(true);
+  }
+  let data = null;
+  try { data = await response.json(); } catch (error) { signal.throwIfAborted(); }
+  if (!response.ok) throw new Error((data && (data.message || data.error || data.detail)) || ("HTTP " + response.status));
+  return data || {};
+}
+
+function size(bytes) {
+  const mb = (Number(bytes) || 0) / (1024 ** 2);
+  if (mb >= 1024) return (mb / 1024).toFixed(2) + " GB";
+  if (mb > 0 && mb < 0.01) return "< 0.01 MB";
+  return mb.toFixed(2) + " MB";
+}
+
+function clock(seconds) {
+  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  return Math.floor(total / 60) + ":" + String(total % 60).padStart(2, "0");
+}
+
+function node(tag, text, className) {
+  const element = document.createElement(tag);
+  if (text) element.textContent = text;
+  if (className) element.className = className;
+  return element;
+}
+
+function visibleSongs() {
+  const term = el("search").value.trim().toLocaleLowerCase();
+  const songs = (runtime.scan?.songs || []).filter((song) =>
+    song.title.toLocaleLowerCase().includes(term) || song.singer.toLocaleLowerCase().includes(term));
+  if (el("sort").value === "size") songs.sort((a, b) => b.total_bytes - a.total_bytes);
+  if (el("sort").value === "title") songs.sort((a, b) => a.title.localeCompare(b.title, "zh-CN"));
+  return songs;
+}
+
+function selectedSongs() {
+  return (runtime.scan?.songs || []).filter((song) => !song.is_active && runtime.selected.has(song.id));
+}
+
+function updateSelection() {
+  const available = visibleSongs().filter((song) => !song.is_active);
+  const checked = available.filter((song) => runtime.selected.has(song.id)).length;
+  el("select-all").disabled = runtime.busy || !available.length;
+  el("select-all").checked = checked > 0 && checked === available.length;
+  el("select-all").indeterminate = checked > 0 && checked < available.length;
+  const selected = selectedSongs();
+  el("selected-count").textContent = "已选 " + selected.length + " 首";
+  el("delete-selected").disabled = runtime.busy || !selected.length;
+  el("prune-selected").disabled = runtime.busy || !selected.some((song) => song.has_project_files);
+}
+
+function actionButton(label, kind, action, disabled = false) {
+  const button = node("button", label, "mini " + kind);
+  button.disabled = disabled || runtime.busy;
+  button.addEventListener("click", action);
+  return button;
+}
+
+function songRow(song) {
+  const row = node("article", "", "song");
+  const checkbox = node("input");
+  checkbox.type = "checkbox";
+  checkbox.setAttribute("aria-label", "选择 " + song.title);
+  checkbox.checked = runtime.selected.has(song.id);
+  checkbox.disabled = song.is_active || runtime.busy;
+  checkbox.addEventListener("change", () => {
+    if (checkbox.checked) runtime.selected.add(song.id);
+    else runtime.selected.delete(song.id);
+    updateSelection();
+  });
+  const body = node("div", "", "song-main");
+  const badges = node("div", "", "badges");
+  if (song.singer) badges.append(node("span", song.singer, "chip"));
+  if (song.engine) badges.append(node("span", song.engine.toUpperCase(), "chip " + (song.engine === "svc" ? "svc" : "rvc")));
+  badges.append(node("span", song.output_format.toUpperCase(), "chip"));
+  if (song.duration) badges.append(node("span", clock(song.duration), "chip"));
+  if (song.has_lyrics) badges.append(node("span", "歌词", "chip ok"));
+  if (song.created_at) badges.append(node("span", new Date(song.created_at * 1000).toLocaleString("zh-CN"), "chip"));
+  if (song.is_active) badges.append(node("span", "使用中", "chip waiting"));
+  body.append(node("h3", song.title, "song-title"), badges,
+    node("p", `共 ${size(song.total_bytes)} · 成品 ${size(song.final_bytes)} · 工程 ${size(song.project_bytes)}`, "meta"));
+  const actions = node("div", "", "tools song-actions");
+  const play = (mode) => run("play_cached_cover", { item_id: song.id, mode });
+  actions.append(actionButton("播放（推到点歌台）", "primary", () => play("now")),
+    actionButton("加入队列", "", () => play("enqueue")));
+  if (song.has_project_files) actions.append(actionButton("仅删工程", "", () => prune([song.id]), song.is_active));
+  actions.append(actionButton("删除", "danger", () => remove([song.id]), song.is_active));
+  row.append(checkbox, body, actions);
+  return row;
+}
+
+function render() {
+  const scan = runtime.scan;
+  if (scan) {
+    el("total-size").textContent = size(scan.total_disk_bytes);
+    el("final-size").textContent = size(scan.final_total_bytes);
+    el("project-size").textContent = size(scan.project_total_bytes);
+    el("stem-size").textContent = size(scan.stem_cache_bytes);
+    el("song-count").textContent = scan.song_count + " 首歌曲";
+    el("project-count").textContent = scan.songs_with_project_count + " 首保留工程";
+    el("stem-count").textContent = scan.stem_cache_count + " 项缓存";
+  }
+  el("refresh").disabled = runtime.busy;
+  el("prune-all").disabled = runtime.busy || !scan?.songs.some((song) => song.has_project_files && !song.is_active);
+  el("clear-stems").disabled = runtime.busy || runtime.running || !(scan?.stem_cache_count || scan?.stem_cache_bytes);
+  el("running-note").textContent = runtime.running ? "歌曲合成中，干声缓存暂不可清空" : "";
+  updateSelection();
+  const songs = visibleSongs();
+  const message = !scan ? (runtime.busy ? "正在读取缓存…" : "读取失败，请刷新重试。")
+    : scan.song_count ? "没有符合搜索条件的歌曲。" : "还没有已合成的歌曲。";
+  el("songs").replaceChildren(...(songs.length ? songs.map(songRow) : [node("p", message, "empty")]));
+}
+
+function apply(result) {
+  if (result.kind === "error") throw new Error(result.message || "操作失败");
+  if (result.scan) {
+    runtime.scan = result.scan;
+    runtime.selected = new Set(selectedSongs().map((song) => song.id));
+  }
+  runtime.running = Boolean(result.is_job_running);
+}
+
+async function run(action, values = {}) {
+  if (runtime.busy) return;
+  runtime.busy = true;
+  render();
+  try {
+    const data = await callAction(action, values);
+    const result = data.result || data;
+    apply(result);
+    if (action === "play_cached_cover") {
+      const fresh = await callAction("list_music_cache", {});
+      apply(fresh.result || fresh);
+    }
+    if (action !== "list_music_cache") {
+      const freed = result.freed_bytes == null ? "" : " · 释放 " + size(result.freed_bytes);
+      const protectedSongs = result.protected_ids?.length ? " · 跳过 " + result.protected_ids.length + " 首使用中的歌曲" : "";
+      toast((result.message || "操作成功") + freed + protectedSongs, "ok");
+    }
+  } catch (error) {
+    if (!runtime.controller.signal.aborted) toast(error.message || String(error), "bad");
+  } finally {
+    runtime.busy = false;
+    render();
+  }
+}
+
+function prune(ids) {
+  if (!window.confirm(`清理所选 ${ids.length} 首歌曲的工程文件，仅保留成品、清单和歌词？`)) return;
+  run("prune_cached_project", { item_ids: ids });
+}
+
+function remove(ids) {
+  if (!window.confirm(`删除所选 ${ids.length} 首歌曲及其缓存文件？`)) return;
+  run("delete_cached_song", { item_ids: ids });
+}
+
+el("refresh").addEventListener("click", () => run("list_music_cache"));
+el("search").addEventListener("input", render);
+el("sort").addEventListener("change", render);
+el("select-all").addEventListener("change", (event) => {
+  for (const song of visibleSongs().filter((one) => !one.is_active)) {
+    if (event.target.checked) runtime.selected.add(song.id);
+    else runtime.selected.delete(song.id);
+  }
+  render();
+});
+el("delete-selected").addEventListener("click", () => remove(selectedSongs().map((song) => song.id)));
+el("prune-selected").addEventListener("click", () => prune(selectedSongs().filter((song) => song.has_project_files).map((song) => song.id)));
+el("prune-all").addEventListener("click", () => {
+  if (window.confirm("清理所有闲置歌曲的工程文件，仅保留成品、清单和歌词？")) run("prune_cached_project", { all: true });
+});
+el("clear-stems").addEventListener("click", () => {
+  if (window.confirm("清空共享干声缓存？再次合成时会重新分离所需的干声。")) run("clear_stem_cache");
+});
+
+async function start() {
+  await loadRuntime(false);
+  if (!runtime.controller.signal.aborted) run("list_music_cache");
+}
+window.addEventListener("pagehide", () => runtime.controller.abort());
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted) {
+    runtime.controller = new AbortController();
+    start();
+  }
+});
+start();
+</script>
+</body>
+</html>
