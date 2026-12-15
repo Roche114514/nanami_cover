@@ -25,7 +25,7 @@ import time
 import uuid
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from sdk.plugin import PluginBase
 
@@ -47,7 +47,8 @@ from .lyrics import (
     sidecar_lyrics_path,
 )
 from .player import Player, PygameBackend, audio_seconds
-from .queue import CoverQueue, STATE_QUEUED
+from . import client
+from .queue import CoverQueue, QueueItem, STATE_QUEUED
 from .sep_runner import validate_overlap
 
 try:  # 规范 12：插件日志走 SDK 门面
@@ -122,6 +123,7 @@ class NanamiCoverPlugin(PluginBase):
         register.register_llm_tool(self._register_tools)
         self._register_page(register, code_dir)
         self._register_settings(register)
+        client._active = self
         logger.info("nanami_cover: 接线完成（character=%s, source=%s）", settings.character_name, settings.source)
 
     def _on_init_chat(self, context) -> None:
@@ -159,6 +161,8 @@ class NanamiCoverPlugin(PluginBase):
         正常退出时 worker 自己也会因为 stdin 关掉而退出；这里只是提前一点，
         顺便停播放器。
         """
+        if client._active is self:
+            client._active = None
         self._playback_stop.set()
         self._release_consumer_lock()
         try:
@@ -471,6 +475,8 @@ class NanamiCoverPlugin(PluginBase):
         bypass_cache: bool = False,
         singer: str = "",
         explicit_singer: bool = False,
+        deliver: bool = True,
+        on_item: Callable[[QueueItem], None] | None = None,
     ) -> tuple[bool, str]:
         settings = self._store.get() if self._store else None
         if settings is None or self._queue is None or self._runner is None:
@@ -507,8 +513,12 @@ class NanamiCoverPlugin(PluginBase):
             if hit:
                 output = str(hit.get("output") or "")
                 logger.info("nanami_cover: 缓存命中《%s》→ %s (singer=%s)", title, output, effective_singer)
-                self._queue.record_replay(title=title, source=source, output=output,
-                                          engine=engine, voice_label=voice_label)
+                item = self._queue.record_replay(title=title, source=source, output=output,
+                                                 engine=engine, voice_label=voice_label)
+                if on_item:
+                    on_item(item)
+                if not deliver:
+                    return True, "缓存命中"
                 display = str(hit.get("title") or title)
                 self._deliver(CoverJob(query=title, source=source, pick_index=0,
                                        skip_rvc=effective_skip_rvc,
@@ -530,7 +540,8 @@ class NanamiCoverPlugin(PluginBase):
                 job.singer = job.singer or effective_singer
                 outcome["job"] = job
                 try:
-                    self._deliver(job)
+                    if deliver:
+                        self._deliver(job)
                 finally:
                     completed.set()
 
@@ -584,7 +595,9 @@ class NanamiCoverPlugin(PluginBase):
             finally:
                 guard.unlink(missing_ok=True)
 
-        self._queue.submit(title=title, source=source, run=run, engine=engine, voice_label=voice_label)
+        item = self._queue.submit(title=title, source=source, run=run, engine=engine, voice_label=voice_label)
+        if on_item:
+            on_item(item)
         position = self._queue.snapshot().get("pending") or 1
         if position > 1:
             return True, f"《{title}》已排队（前面还有 {int(position) - 1} 首）"
