@@ -66,7 +66,7 @@ PLUGIN_DESCRIPTION = (
 
 class NanamiCoverPlugin(PluginBase):
     plugin_id = PLUGIN_ID
-    plugin_version = "0.9.7"
+    plugin_version = "0.9.8"
     plugin_name = "七海千秋 · 唱歌"
 
     def __init__(self) -> None:

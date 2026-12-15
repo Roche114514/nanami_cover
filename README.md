@@ -1,6 +1,6 @@
 # 七海千秋 · 唱歌（nanami_cover）
 
-**v0.9.7 · 一键 SVC 翻唱、音乐缓存管理与点歌台播放控制**
+**v0.9.8 · 一键 SVC 翻唱、音乐缓存管理与点歌台播放控制**
 
 适用于 2.6.0 及以上版本的 [Shinsekai（新世界）](https://github.com/RachelForster/Shinsekai)。
 
