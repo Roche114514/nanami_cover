@@ -4,6 +4,27 @@
 
 适用于 2.6.0 及以上版本的 [Shinsekai（新世界）](https://github.com/RachelForster/Shinsekai)。
 
+### 供其他插件调用
+
+同一宿主 Python 进程中的插件可在翻唱插件启用并完成初始化后取得客户端。请保留同一个客户端查询任务，宿主重新加载插件后需重新获取。
+
+```python
+from plugins.nanami_cover import get_client
+
+client = get_client()
+task_id = client.submit_cover("歌曲名", singer="角色名", source="bilibili")
+# 稍后在后台查询进度，避免阻塞界面
+status = client.get_status(task_id)
+if status["state"] == "done":
+    audio_format, audio_bytes = client.get_result(task_id)
+```
+
+- 音源支持 `bilibili` 和 `youtube`，省略时沿用设置。仅接受搜索词，使用本地音源的用户需要显式指定网络音源。省略角色时使用默认演唱者。
+- 默认只生成或复用缓存，任务仍显示在点歌台。传入 `deliver=True` 可沿用原有播放和聊天通知。
+- `get_status` 返回 `state`（queued / running / done / failed / cancelled）、`stage` 和 `progress`（0 到 1）。`cancel_cover(task_id)` 仅在仍排队时返回 True 并取消。
+- 任务仅在当前客户端和队列保留期内可查。`list_covers()` 列出共享缓存中的 id、title 和 singer，可将缓存 id 交给 `get_result` 读取完整音频。请在后台按需读取，避免重复加载。
+- 插件不可用或任务未成功时会抛出 RuntimeError，未知或过期的 ID 会抛出 KeyError。输入无效或缓存失效时请处理 ValueError 和 OSError。
+
 在 Shinsekai 里说「唱一首 千本樱」，或者在「翻唱控制台」点一下「开始翻唱」，插件就会分离原曲人声、去混响，用你选的音色翻唱，再把成品送进内置播放器。默认引擎是 **Seed-VC 44.1 kHz 零样本 SVC**，准备一段 **6–12 秒的干净参考干声**就能换声，无需训练模型。
 
 ## 快速开始

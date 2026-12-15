@@ -141,6 +141,12 @@ class CoverQueue:
         with self._lock:
             return len([one for one in self._items if one.state in (STATE_QUEUED, STATE_RUNNING)])
 
+    def item_snapshot(self, item: QueueItem) -> dict[str, Any]:
+        with self._lock:
+            if self._find_locked(item.id) is not item:
+                raise KeyError(item.id)
+            return item.as_dict()
+
     def cancel(self, item_id: str) -> bool:
         """只取消**还在排队**的；正在跑的那首要么等它结束，要么直接丢成品。"""
         with self._lock:
